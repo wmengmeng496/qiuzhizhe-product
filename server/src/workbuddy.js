@@ -26,12 +26,52 @@ function createOpaqueToken(prefix) {
   return `${prefix}_${randomBytes(32).toString('base64url')}`;
 }
 
+export function normalizeRedirectUri(value) {
+  try {
+    return new URL(String(value)).toString();
+  } catch {
+    throw new ApiError(400, 'OAuth 回调地址格式无效');
+  }
+}
+
+export function redirectUriMatches(registeredRedirectUris, redirectUri) {
+  const normalizedRedirectUri = normalizeRedirectUri(redirectUri);
+  return (registeredRedirectUris || []).some((registeredRedirectUri) => normalizeRedirectUri(registeredRedirectUri) === normalizedRedirectUri);
+}
+
+function decodeOAuthClientCredential(value) {
+  try {
+    return decodeURIComponent(String(value).replace(/\+/g, ' '));
+  } catch {
+    throw new ApiError(401, 'invalid_client');
+  }
+}
+
+export function readOAuthClientCredentials(req) {
+  const authorization = String(req.headers?.authorization || '');
+  if (/^Basic\s/i.test(authorization)) {
+    const encoded = authorization.replace(/^Basic\s+/i, '');
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    const separator = decoded.indexOf(':');
+    if (!encoded || separator < 0) throw new ApiError(401, 'invalid_client');
+    return {
+      clientId: decodeOAuthClientCredential(decoded.slice(0, separator)),
+      clientSecret: decodeOAuthClientCredential(decoded.slice(separator + 1)),
+    };
+  }
+  return {
+    clientId: String(req.body?.client_id || ''),
+    clientSecret: String(req.body?.client_secret || ''),
+  };
+}
+
 export function normalizeRedirectUris(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > 10) throw new ApiError(400, 'redirect_uris 必须包含至少一个回调地址');
   return value.map((item) => {
-    const url = new URL(String(item));
+    const normalized = normalizeRedirectUri(item);
+    const url = new URL(normalized);
     if (url.protocol !== 'https:' && url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') throw new ApiError(400, 'OAuth 回调地址必须使用 HTTPS');
-    return url.toString();
+    return normalized;
   });
 }
 
@@ -55,7 +95,7 @@ async function verifyClient(clientId, clientSecret, redirectUri) {
   if (!found.rowCount) throw new ApiError(401, 'invalid_client');
   const client = found.rows[0];
   if (clientSecret !== undefined && (!clientSecret || !(await bcrypt.compare(String(clientSecret), client.client_secret_hash)))) throw new ApiError(401, 'invalid_client');
-  if (redirectUri && !client.redirect_uris.includes(redirectUri)) throw new ApiError(400, 'invalid_grant');
+  if (redirectUri && !redirectUriMatches(client.redirect_uris, redirectUri)) throw new ApiError(400, 'invalid_grant');
   return client;
 }
 
@@ -86,7 +126,7 @@ export function oauthAuthorizationServerMetadata(req, res) {
     registration_endpoint: `${root}/api/oauth/register`,
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
-    token_endpoint_auth_methods_supported: ['client_secret_post'],
+    token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
     scopes_supported: OAUTH_SCOPES,
   });
@@ -98,8 +138,9 @@ export async function registerOAuthClient(req, res) {
   const clientName = String(req.body?.client_name || 'WorkBuddy Connector').trim().slice(0, 120);
   const clientId = `zyc_${randomBytes(16).toString('hex')}`;
   const clientSecret = createOpaqueToken('zys');
+  const tokenEndpointAuthMethod = req.body?.token_endpoint_auth_method === 'client_secret_post' ? 'client_secret_post' : 'client_secret_basic';
   await query('insert into oauth_clients (client_id, client_secret_hash, client_name, redirect_uris) values ($1, $2, $3, $4)', [clientId, await bcrypt.hash(clientSecret, 10), clientName, redirectUris]);
-  res.status(201).json({ client_id: clientId, client_secret: clientSecret, client_name: clientName, redirect_uris: redirectUris, grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'client_secret_post' });
+  res.status(201).json({ client_id: clientId, client_secret: clientSecret, client_name: clientName, redirect_uris: redirectUris, grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: tokenEndpointAuthMethod });
 }
 
 export async function startOAuthAuthorization(req, res) {
@@ -107,36 +148,39 @@ export async function startOAuthAuthorization(req, res) {
     response_type: z.literal('code'), client_id: z.string().min(1), redirect_uri: z.string().url(), scope: z.string().optional(), state: z.string().max(2000).optional(),
     code_challenge: z.string().min(43).max(128), code_challenge_method: z.literal('S256'),
   }).parse(req.query);
-  const client = await verifyClient(input.client_id, undefined, input.redirect_uri);
-  const params = new URLSearchParams({ client_id: input.client_id, client_name: client.client_name, redirect_uri: input.redirect_uri, scope: normalizeScopes(input.scope).join(' '), code_challenge: input.code_challenge, code_challenge_method: input.code_challenge_method });
+  const redirectUri = normalizeRedirectUri(input.redirect_uri);
+  const client = await verifyClient(input.client_id, undefined, redirectUri);
+  const params = new URLSearchParams({ client_id: input.client_id, client_name: client.client_name, redirect_uri: redirectUri, scope: normalizeScopes(input.scope).join(' '), code_challenge: input.code_challenge, code_challenge_method: input.code_challenge_method });
   if (input.state) params.set('state', input.state);
   res.redirect(`/oauth/authorize?${params.toString()}`);
 }
 
 export async function confirmOAuthAuthorization(req, res) {
   const input = z.object({ clientId: z.string().min(1), redirectUri: z.string().url(), scope: z.string(), state: z.string().max(2000).optional().default(''), codeChallenge: z.string().min(43).max(128), approved: z.boolean() }).parse(req.body);
-  await verifyClient(input.clientId, undefined, input.redirectUri);
+  const redirectUri = normalizeRedirectUri(input.redirectUri);
+  await verifyClient(input.clientId, undefined, redirectUri);
   const scopes = normalizeScopes(input.scope);
   if (!input.approved) {
-    res.json({ success: true, redirectUrl: appendOAuthResult(input.redirectUri, { error: 'access_denied', state: input.state }) });
+    res.json({ success: true, redirectUrl: appendOAuthResult(redirectUri, { error: 'access_denied', state: input.state }) });
     return;
   }
   const code = createOpaqueToken('zyc');
   await query(
     `insert into oauth_authorization_codes (code_hash, client_id, user_id, redirect_uri, scope, code_challenge, expires_at)
      values ($1, $2, $3, $4, $5, $6, $7)`,
-    [hashToken(code), input.clientId, req.user.id, input.redirectUri, scopes.join(' '), input.codeChallenge, new Date(Date.now() + CODE_TTL_MS)],
+    [hashToken(code), input.clientId, req.user.id, redirectUri, scopes.join(' '), input.codeChallenge, new Date(Date.now() + CODE_TTL_MS)],
   );
   await recordEvent(req, { userId: req.user.id, eventType: 'auth.workbuddy.bind', entityType: 'oauth_client', entityId: input.clientId });
-  res.json({ success: true, redirectUrl: appendOAuthResult(input.redirectUri, { code, state: input.state }) });
+  res.json({ success: true, redirectUrl: appendOAuthResult(redirectUri, { code, state: input.state }) });
 }
 
 export async function exchangeOAuthToken(req, res) {
   res.set('Cache-Control', 'no-store');
   const grantType = String(req.body?.grant_type || '');
-  const clientId = String(req.body?.client_id || '');
-  if (!req.body?.client_secret) throw new ApiError(401, 'invalid_client');
-  await verifyClient(clientId, req.body.client_secret, req.body?.redirect_uri);
+  const { clientId, clientSecret } = readOAuthClientCredentials(req);
+  if (!clientId || !clientSecret) throw new ApiError(401, 'invalid_client');
+  const redirectUri = req.body?.redirect_uri ? normalizeRedirectUri(req.body.redirect_uri) : undefined;
+  await verifyClient(clientId, clientSecret, redirectUri);
   if (grantType === 'authorization_code') {
     const challenge = createHash('sha256').update(String(req.body?.code_verifier || '')).digest('base64url');
     const found = await query(
@@ -144,7 +188,7 @@ export async function exchangeOAuthToken(req, res) {
        where code_hash = $1 and client_id = $2 and redirect_uri = $3 and code_challenge = $4
          and consumed_at is null and expires_at > now()
        returning user_id, scope`,
-      [hashToken(String(req.body?.code || '')), clientId, req.body?.redirect_uri, challenge],
+      [hashToken(String(req.body?.code || '')), clientId, redirectUri, challenge],
     );
     if (!found.rowCount) throw new ApiError(400, 'invalid_grant');
     res.json(await issueTokens(clientId, found.rows[0].user_id, found.rows[0].scope));

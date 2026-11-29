@@ -1,12 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { dispatchMcpMessage, handleMcpDelete, handleMcpGet, hashToken, normalizeRedirectUris, normalizeScopes } from '../src/workbuddy.js';
+import { dispatchMcpMessage, handleMcpDelete, handleMcpGet, hashToken, normalizeRedirectUri, normalizeRedirectUris, normalizeScopes, readOAuthClientCredentials, redirectUriMatches } from '../src/workbuddy.js';
 
 test('WorkBuddy OAuth accepts HTTPS and localhost redirect URIs only', () => {
   assert.deepEqual(normalizeRedirectUris(['https://workbuddy.cn/callback']), ['https://workbuddy.cn/callback']);
+  assert.deepEqual(normalizeRedirectUris(['https://oauth-callback.workbuddy.cn']), ['https://oauth-callback.workbuddy.cn/']);
   assert.deepEqual(normalizeRedirectUris(['http://127.0.0.1:3000/callback']), ['http://127.0.0.1:3000/callback']);
   assert.throws(() => normalizeRedirectUris(['http://example.com/callback']));
+  assert.throws(() => normalizeRedirectUris(['not a URL']), (error) => error.status === 400);
+});
+
+test('WorkBuddy OAuth normalizes only equivalent redirect URIs', () => {
+  assert.equal(normalizeRedirectUri('https://oauth-callback.workbuddy.cn'), normalizeRedirectUri('https://oauth-callback.workbuddy.cn/'));
+  assert.equal(redirectUriMatches(['https://oauth-callback.workbuddy.cn/'], 'https://oauth-callback.workbuddy.cn'), true);
+  assert.equal(redirectUriMatches(['https://oauth-callback.workbuddy.cn'], 'https://oauth-callback.workbuddy.cn/'), true);
+  assert.equal(redirectUriMatches(['https://oauth-callback.workbuddy.cn/callback'], 'https://oauth-callback.workbuddy.cn/'), false);
+  assert.equal(redirectUriMatches(['https://oauth-callback.workbuddy.cn/?state=1'], 'https://oauth-callback.workbuddy.cn/?state=2'), false);
 });
 
 test('WorkBuddy OAuth rejects unknown scopes and removes duplicates', () => {
@@ -21,6 +31,18 @@ test('WorkBuddy stores only deterministic token hashes', () => {
 });
 
 
+test('WorkBuddy token endpoint accepts Basic and form client credentials', () => {
+  const basic = Buffer.from(`${encodeURIComponent('zyc_test')}:${encodeURIComponent('secret:value')}`).toString('base64');
+  assert.deepEqual(readOAuthClientCredentials({ headers: { authorization: `Basic ${basic}` }, body: {} }), {
+    clientId: 'zyc_test',
+    clientSecret: 'secret:value',
+  });
+  assert.deepEqual(readOAuthClientCredentials({ headers: {}, body: { client_id: 'zyc_post', client_secret: 'post_secret' } }), {
+    clientId: 'zyc_post',
+    clientSecret: 'post_secret',
+  });
+  assert.throws(() => readOAuthClientCredentials({ headers: { authorization: 'Basic invalid' }, body: {} }), (error) => error.status === 401 && error.message === 'invalid_client');
+});
 test('MCP initialize returns a supported Streamable HTTP protocol result', async () => {
   const result = await dispatchMcpMessage({}, {}, {}, {
     jsonrpc: '2.0',
