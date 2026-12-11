@@ -1,0 +1,23 @@
+{
+  "name": "zhiyin-resume-optimizer",
+  "version": "1.0.1",
+  "description": "Evidence-based Chinese resume optimization skill connected to Zhiyin Resume",
+  "author": {
+    "name": "职引简历",
+    "email": "support@qiuzhijianli.xyz"
+  },
+  "category": "skill",
+  "homepage": "https://www.qiuzhijianli.xyz",
+  "license": "Proprietary",
+  "keywords": [
+    "workbuddy",
+    "skill",
+    "resume",
+    "job-search",
+    "ats",
+    "career"
+  ],
+  "skills": [
+    "./skills/zhiyin-resume-optimizer"
+  ]
+}

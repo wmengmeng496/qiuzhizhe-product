@@ -2,6 +2,9 @@ import { config } from './config.js';
 import { ApiError } from './errors.js';
 import { redactAiMessages, restoreAiResult } from './pii.js';
 import { aiDefaults, aiModelMap, aiPrompts, aiProvider, resumeOptimizeModes } from '../config/ai.config.js';
+import { buildAtsPromptContext, scoreResumeAgainstJob } from './ats-library.js';
+import { getCurrentAtsLibrary } from './ats-repository.js';
+import { getActiveModelConfig } from './admin-config.js';
 
 function extractJson(content) {
   try {
@@ -269,13 +272,20 @@ async function extractResumeTextFromImages({ pageImages, model = aiProvider.ocrM
 }
 
 export async function callAiJson({ model, modelCandidates, messages, temperature = 0.5, maxTokens = 4000, deadline: suppliedDeadline }) {
-  if (!config.ai.key) {
-    throw new ApiError(503, 'AI 服务还没有配置密钥，请先配置 TOAPIS_API_KEY 或 CUSTOM_PROXY_KEY');
+  const managed = await getActiveModelConfig();
+  const apiKey = managed?.apiKey || config.ai.key;
+  const provider = managed?.provider || 'generic-chat-completion-api';
+  const apiUrl = managed?.baseUrl
+    ? joinUrl(managed.baseUrl, provider === 'openai' ? '/responses' : aiProvider.chatCompletionsPath)
+    : config.ai.url;
+  const defaultModel = managed?.defaultModel || aiProvider.defaultModel;
+  if (!apiKey) {
+    throw new ApiError(503, 'AI 服务还没有配置密钥，请先在管理后台配置模型 Key');
   }
 
   const modelsToTry = uniqueModels(Array.isArray(modelCandidates) && modelCandidates.length > 0
     ? modelCandidates
-    : [model, aiProvider.defaultModel, ...(aiProvider.fallbackModels || [])]);
+    : [model, defaultModel, ...(aiProvider.fallbackModels || [])]);
   const protectedPayload = redactAiMessages(messages);
   const deadline = Math.min(suppliedDeadline ?? Infinity, Date.now() + config.ai.timeoutMs);
 
@@ -287,21 +297,13 @@ export async function callAiJson({ model, modelCandidates, messages, temperature
 
     try {
       const isGemini = String(activeModel).toLowerCase().includes('gemini');
-      const response = await fetch(config.ai.url, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${config.ai.key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: activeModel,
-          messages: protectedPayload.messages,
-          temperature,
-          max_tokens: maxTokens,
-          ...(isGemini ? {} : { response_format: aiProvider.responseFormat }),
-          ...(activeModel.startsWith('gpt-5.6') ? { reasoning_effort: 'none' } : {}),
-        }),
+      const requestBody = provider === 'openai'
+        ? { model: activeModel, input: protectedPayload.messages, max_output_tokens: maxTokens, text: { format: aiProvider.responseFormat } }
+        : { model: activeModel, messages: protectedPayload.messages, temperature, max_tokens: maxTokens, ...(isGemini ? {} : { response_format: aiProvider.responseFormat }), ...(activeModel.startsWith('gpt-5.6') ? { reasoning_effort: 'none' } : {}) };
+      const response = await fetch(apiUrl, {
+        method: 'POST', signal: controller.signal,
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
       });
 
       const text = await response.text();
@@ -320,7 +322,9 @@ export async function callAiJson({ model, modelCandidates, messages, temperature
         throw new ApiError(502, '上游 AI 服务返回了无效 JSON');
       }
 
-      const content = data?.choices?.[0]?.message?.content;
+      const content = provider === 'openai'
+        ? (data?.output_text || data?.output?.flatMap((item) => item?.content || []).find((item) => item?.type === 'output_text')?.text)
+        : data?.choices?.[0]?.message?.content;
       if (!content) {
         throw new ApiError(502, 'AI 返回内容为空');
       }
@@ -422,30 +426,57 @@ export async function generateCareerPhotoWithAi(input) {
   }
 }
 
-export async function optimizeResumeWithAi(input) {
-  const deadline = Date.now() + aiProvider.resumeTimeoutMs;
+async function resolveResumeContent(input, deadline) {
   let resumeContent = String(input.resumeContent || '').trim();
-  let extractedOcrText = '';
+  let extractedResumeContent = '';
   const hasPageImages = Array.isArray(input.resumePageImages) && input.resumePageImages.length > 0;
   if (hasPageImages) {
     const ocrText = await extractResumeTextFromImages({ pageImages: input.resumePageImages, deadline });
-    if (looksReadableResumeText(ocrText)) {
-      resumeContent = ocrText;
-      extractedOcrText = ocrText;
-    } else {
+    if (!looksReadableResumeText(ocrText)) {
       throw new ApiError(502, '简历页面视觉识别失败，请检查 AI 模型配置后重试，或上传 DOCX/TXT 简历');
     }
+    resumeContent = ocrText;
+    extractedResumeContent = ocrText;
   }
 
   if (!looksReadableResumeText(resumeContent)) {
     throw new ApiError(400, '简历文本无法读取，请上传清晰图片或可复制文本的 DOCX/TXT 简历');
   }
+  return { resumeContent, extractedResumeContent };
+}
+
+export async function assessResumeWithAi(input) {
+  const deadline = Date.now() + aiProvider.resumeTimeoutMs;
+  const { resumeContent, extractedResumeContent } = await resolveResumeContent(input, deadline);
+  const result = scoreResumeAgainstJob({
+    resumeContent,
+    jobRequirements: input.jobRequirements,
+    jobTitle: input.jobTitle,
+    library: getCurrentAtsLibrary(),
+  });
+
+  return {
+    ...result,
+    model: `ats-library-${result.version}`,
+    extractedResumeContent: extractedResumeContent || undefined,
+  };
+}
+
+export async function optimizeResumeWithAi(input) {
+  const deadline = Date.now() + aiProvider.resumeTimeoutMs;
+  const { resumeContent, extractedResumeContent } = await resolveResumeContent(input, deadline);
+  const beforeAts = scoreResumeAgainstJob({
+    resumeContent,
+    jobRequirements: input.jobRequirements,
+    jobTitle: input.jobTitle,
+    library: getCurrentAtsLibrary(),
+  });
 
   const modeInstruction = resumeOptimizeModes[input.optimizeMode] || resumeOptimizeModes.full;
   const prompts = aiPrompts.resumeOptimize;
   const messages = [
     { role: 'system', content: prompts.system },
-    { role: 'user', content: prompts.user({ input: { ...input, resumeContent }, modeInstruction }) },
+    { role: 'user', content: prompts.user({ input: { ...input, resumeContent, atsContext: buildAtsPromptContext(beforeAts) }, modeInstruction }) },
   ];
   let result = await callAiJson({
     model: input.model || aiProvider.defaultModel,
@@ -479,7 +510,15 @@ export async function optimizeResumeWithAi(input) {
       throw new ApiError(502, 'AI 未能有效优化简历，请重试或选择单个模块优化');
     }
   }
-  if (extractedOcrText) result.extractedResumeContent = extractedOcrText;
+  const afterAts = scoreResumeAgainstJob({
+    resumeContent: result.optimizedContent,
+    jobRequirements: input.jobRequirements,
+    jobTitle: input.jobTitle,
+    library: getCurrentAtsLibrary(),
+  });
+  result.matchScore = afterAts.overallScore;
+  result.atsAnalysis = { ...afterAts, beforeScore: beforeAts.overallScore };
+  if (extractedResumeContent) result.extractedResumeContent = extractedResumeContent;
   return result;
 }
 

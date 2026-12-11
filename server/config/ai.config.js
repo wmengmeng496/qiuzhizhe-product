@@ -93,7 +93,7 @@ ${input.optimizeMode === 'intro' ? `
 4. 文风要像候选人能在面试开场自然说出来，同时保留适合放进简历的专业密度。
 ` : ''}
 
-岗位要求（JD）：
+${input.atsContext ? `岗位库匹配参考：\n${input.atsContext}\n\n` : ''}岗位要求（JD）：
 ${input.jobRequirements}
 
 原始简历：

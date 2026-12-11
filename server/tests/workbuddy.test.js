@@ -43,6 +43,7 @@ test('WorkBuddy token endpoint accepts Basic and form client credentials', () =>
   });
   assert.throws(() => readOAuthClientCredentials({ headers: { authorization: 'Basic invalid' }, body: {} }), (error) => error.status === 401 && error.message === 'invalid_client');
 });
+
 test('MCP initialize returns a supported Streamable HTTP protocol result', async () => {
   const result = await dispatchMcpMessage({}, {}, {}, {
     jsonrpc: '2.0',

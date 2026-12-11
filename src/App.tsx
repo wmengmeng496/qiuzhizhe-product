@@ -5,7 +5,7 @@ import ProductShell from "./components/layout/ProductShell";
 
 function AppShell() {
   const location = useLocation();
-  const isStandalone = ["/", "/auth", "/terms", "/privacy"].includes(location.pathname);
+  const isStandalone = ["/", "/auth", "/terms", "/privacy", "/admin"].includes(location.pathname);
 
   return (
     <>

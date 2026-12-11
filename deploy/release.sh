@@ -15,6 +15,23 @@ if [ ! -f server/.env ]; then
   exit 1
 fi
 
+required_env='SMS_REQUIRED DATABASE_URL JWT_SECRET CORS_ORIGIN ADMIN_TOKEN ADMIN_ENCRYPTION_KEY ALIBABA_CLOUD_ACCESS_KEY_ID ALIBABA_CLOUD_ACCESS_KEY_SECRET ALIBABA_CLOUD_SMS_SIGN_NAME ALIBABA_CLOUD_SMS_TEMPLATE_CODE'
+missing_env=''
+for name in $required_env; do
+  value=$(awk -F= -v key="$name" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' server/.env)
+  case "$value" in
+    ''|replace-with-*|'<'*'>') missing_env="$missing_env $name" ;;
+  esac
+done
+sms_required=$(awk -F= '$1 == "SMS_REQUIRED" {sub(/^[^=]*=/, ""); print; exit}' server/.env)
+if [ "$sms_required" != "true" ]; then
+  missing_env="$missing_env SMS_REQUIRED(true)"
+fi
+if [ -n "$missing_env" ]; then
+  echo "错误：server/.env 缺少必填生产配置:$missing_env" >&2
+  exit 1
+fi
+
 APP_RELEASE=${APP_RELEASE:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
 export APP_RELEASE
 

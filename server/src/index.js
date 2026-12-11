@@ -9,16 +9,34 @@ import router from './routes.js';
 import { errorHandler, notFound, ApiError } from './errors.js';
 import { applySchema } from './schema.js';
 import { oauthAuthorizationServerMetadata, oauthProtectedResourceMetadata } from './workbuddy.js';
+import { initializeAtsLibrary } from './ats-repository.js';
 
 const app = express();
+// Public traffic reaches the API through local/private Nginx hops. Trust only those
+// proxy ranges so req.ip resolves to the original client for rate limiting and audit logs.
+app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.resolve(dirname, '../../out');
 
 validateProductionConfig();
 
 app.use(helmet({
-  // The WeChat callback still uses an inline bootstrap script. Keep CSP disabled until that flow uses an HttpOnly cookie.
-  contentSecurityPolicy: false,
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      baseUri: ["'self'"],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+      formAction: ["'self'"],
+      scriptSrc: ["'self'", "'sha256-xtqNUUEOB5KZhpl+v7DuLaWnTc+LftgXGgzCSiQahU0='"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdnjs.cloudflare.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com', 'data:'],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https://static.readdy.ai', 'https://thirdwx.qlogo.cn', 'https://wx.qlogo.cn'],
+      connectSrc: ["'self'"],
+      upgradeInsecureRequests: process.env.NODE_ENV === 'production' ? [] : null,
+    },
+  },
   hsts: process.env.NODE_ENV === 'production' ? undefined : false,
   crossOriginOpenerPolicy: false,
   crossOriginResourcePolicy: false,
@@ -61,6 +79,7 @@ app.use((error, req, res, next) => {
 
 try {
   await applySchema();
+  await initializeAtsLibrary();
 } catch (error) {
   if (process.env.NODE_ENV === 'production') throw error;
   console.warn('[api] database unavailable, starting with limited local dev mode:', error.message);

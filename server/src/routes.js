@@ -4,25 +4,26 @@ import { z } from 'zod';
 import {
   getWechatConfig,
   handleWechatCallback,
-  login,
-  loginWithSms,
-  resetPasswordWithSms,
-  register,
-  requireAdmin,
   requireAuth,
   startWechatLogin,
 } from './auth.js';
 import { checkDatabase, query, withTransaction } from './db.js';
 import { asyncHandler, ApiError } from './errors.js';
-import { analyzeInterviewQuestion, generateCareerPhotoWithAi, optimizeResumeWithAi, summarizeInterviewReview } from './ai.js';
+import { analyzeInterviewQuestion, assessResumeWithAi, generateCareerPhotoWithAi, optimizeResumeWithAi, summarizeInterviewReview } from './ai.js';
 import { assertAndConsumeUsage, assertModelAllowed, getUsage, refundUsage } from './usage.js';
-import { config, planLimits } from './config.js';
+import { getCreditAccount } from './credits.js';
+import { config, planLimits, smsConfigStatus } from './config.js';
 import { recordEvent } from './events.js';
-import { sendCode } from './sms.js';
 import { aiProvider } from '../config/ai.config.js';
+import { ATS_LIBRARY_VERSION, atsRuleSets, jobCategories, jobRoles } from './ats-library.js';
 import { rateLimit } from './rate-limit.js';
 import { confirmOAuthAuthorization, exchangeOAuthToken, handleMcp, handleMcpDelete, handleMcpGet, listOAuthConnections, registerOAuthClient, revokeOAuthConnection, startOAuthAuthorization } from './workbuddy.js';
 import { assertPublicAllowedUrl, fetchWithTimeout, readResponseText } from './url-safety.js';
+import adminRouter from './admin-routes.js';
+import secureAuthRouter from './secure-auth-routes.js';
+import adminAuthRouter from './admin-auth-routes.js';
+import { consumeChallenge, maskContact, normalizeContact, readPasswordCredential, setPasswordCredential, upsertVerifiedContact, validatePassword, verifyPassword } from './identity.js';
+import { listUserSessions, revokeUserSessions } from './auth-session.js';
 import {
   consumeDevCareerPhotoUsage,
   consumeDevInterviewUsage,
@@ -30,13 +31,23 @@ import {
   deleteDevUserData,
   getDevUsage,
   listDevResumeOptimizations,
+  listDevAtsAssessments,
   refundDevCareerPhotoUsage,
   refundDevInterviewUsage,
   refundDevResumeUsage,
   saveDevResumeOptimization,
+  saveDevAtsAssessment,
 } from './dev-store.js';
 
 const router = Router();
+
+router.use('/admin/auth', adminAuthRouter);
+router.use('/admin', adminRouter);
+router.use('/auth/v2', secureAuthRouter);
+
+router.get('/ats-library', (_req, res) => {
+  res.json({ success: true, version: ATS_LIBRARY_VERSION, categories: jobCategories, roles: jobRoles, ruleSets: atsRuleSets });
+});
 
 export const optimizeSchema = z.object({
   resumeContent: z.string().max(80000),
@@ -57,6 +68,23 @@ export const optimizeSchema = z.object({
   }
   if (input.resumeContent.trim().length < 20 && input.resumePageImages.length < 1) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['resumePageImages'], message: '图片简历必须提供 1-5 张图片' });
+  }
+});
+
+export const atsAssessmentSchema = z.object({
+  resumeContent: z.string().max(80000),
+  jobRequirements: z.string().min(20).max(80000),
+  model: z.string().default('gpt-5.6-sol'),
+  jobTitle: z.string().trim().max(120).optional().default(''),
+  company: z.string().trim().max(120).optional().default(''),
+  resumePageImages: z.array(z.string().regex(/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/, '简历图片必须是有效的图片数据').max(3_000_000)).max(5).optional().default([]),
+  aiConsent: z.literal(true),
+}).superRefine((input, context) => {
+  if (input.resumePageImages.reduce((total, image) => total + image.length, 0) > 6_000_000) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['resumePageImages'], message: '简历图片总大小过大，请压缩 PDF 或减少页数后重试' });
+  }
+  if (input.resumeContent.trim().length < 20 && input.resumePageImages.length === 0) {
+    context.addIssue({ code: z.ZodIssueCode.too_small, minimum: 20, inclusive: true, type: 'string', path: ['resumeContent'], message: '简历文本至少需要 20 个字符，或提供 1-5 张简历图片用于 OCR' });
   }
 });
 
@@ -129,23 +157,27 @@ router.get('/health', (req, res) => {
       defaultModel: aiProvider.defaultModel,
       ocrModel: aiProvider.ocrModel,
     },
+    sms: { configured: smsConfigStatus().configured, required: config.sms.required },
   });
 });
 
 router.get('/ready', asyncHandler(async (req, res) => {
   const database = await checkDatabase();
-  const ready = database.ready && Boolean(config.ai.key);
+  const sms = smsConfigStatus();
+  const ready = database.ready && Boolean(config.ai.key) && (!config.sms.required || sms.configured);
   res.status(ready ? 200 : 503).json({
     success: ready,
     status: ready ? 'ready' : 'not_ready',
     database,
     ai: { configured: Boolean(config.ai.key) },
+    sms: { configured: sms.configured, required: config.sms.required },
   });
 }));
 
-router.post('/auth/sms/send', rateLimit({ windowMs: 60_000, max: 5, message: '短信请求过于频繁，请稍后再试' }), asyncHandler(sendCode));
-router.post('/auth/login/sms', rateLimit({ windowMs: 60_000, max: 10, message: '登录尝试过于频繁，请稍后再试' }), asyncHandler(loginWithSms));
-router.post('/auth/password/reset/sms', rateLimit({ windowMs: 60_000, max: 5, message: '密码重置请求过于频繁，请稍后再试' }), asyncHandler(resetPasswordWithSms));
+export const legacyAuthRetired = (_req, _res, next) => next(new ApiError(410, '旧版认证接口已停用，请使用 /api/auth/v2'));
+router.post('/auth/sms/send', legacyAuthRetired);
+router.post('/auth/login/sms', legacyAuthRetired);
+router.post('/auth/password/reset/sms', legacyAuthRetired);
 
 function decodeHtmlEntities(value = '') {
   return value
@@ -338,8 +370,8 @@ function parseBossJobHtml(html, url) {
   };
 }
 
-router.post('/auth/register', rateLimit({ windowMs: 60_000, max: 10 }), asyncHandler(register));
-router.post('/auth/login', rateLimit({ windowMs: 60_000, max: 20 }), asyncHandler(login));
+router.post('/auth/register', legacyAuthRetired);
+router.post('/auth/login', legacyAuthRetired);
 router.get('/auth/wechat/config', asyncHandler(getWechatConfig));
 router.get('/auth/wechat/start', asyncHandler(startWechatLogin));
 router.get('/auth/wechat/callback', asyncHandler(handleWechatCallback));
@@ -392,6 +424,79 @@ router.post('/job-description/fetch', rateLimit({ windowMs: 60_000, max: 20 }), 
   res.json({ success: true, job });
 }));
 
+router.get('/me/security', requireAuth, asyncHandler(async (req, res) => {
+  if (req.devMemoryAuth) { res.json({ success: true, contacts: [], identities: [], sessions: [], hasPassword: true, currentSessionId: null }); return; }
+  const [contacts, identities, credential, sessions] = await Promise.all([
+    query('select id,contact_type,contact_value,verified_at,is_primary,created_at from user_contacts where user_id=$1 order by contact_type,is_primary desc', [req.user.id]),
+    query('select id,provider,display_name,avatar_url,created_at from external_identities where user_id=$1 order by created_at', [req.user.id]),
+    query('select user_id,must_change,temporary_expires_at,disabled_at from password_credentials where user_id=$1', [req.user.id]),
+    withTransaction((client) => listUserSessions(client, req.user.id)),
+  ]);
+  res.json({ success: true, contacts: contacts.rows.map((item) => ({ ...item, contact_value: maskContact(item.contact_type, item.contact_value) })), identities: identities.rows, sessions, hasPassword: credential.rowCount > 0 && !credential.rows[0].disabled_at, mustChangePassword: Boolean(credential.rows[0]?.must_change), currentSessionId: req.authSessionId || null });
+}));
+
+router.post('/me/password/change', requireAuth, asyncHandler(async (req, res) => {
+  const input = z.object({
+    currentPassword: z.string().max(128).optional().default(''),
+    newPassword: z.string(),
+    code: z.string().regex(/^\d{6}$/).optional(),
+  }).parse(req.body);
+  validatePassword(input.newPassword);
+  await withTransaction(async (client) => {
+    const credential = await readPasswordCredential(client, req.user.id);
+    if (credential?.temporary_expires_at && new Date(credential.temporary_expires_at) <= new Date()) throw new ApiError(403, '临时密码已过期，请重新申请');
+    
+    // Check verification method:
+    // 1. If verification code is provided, verify against the user's primary/verified phone
+    if (input.code) {
+      const userRow = await client.query('select phone from users where id=$1', [req.user.id]);
+      const phone = userRow.rows[0]?.phone;
+      if (!phone) throw new ApiError(400, '账号尚未绑定手机号，无法通过短信重置密码');
+      const challenge = await consumeChallenge(client, { channel: 'phone', destination: phone, purpose: 'reset', code: input.code });
+      if (!challenge) throw new ApiError(400, '短信验证码错误或已过期，请重新获取');
+    } else {
+      // 2. Otherwise require current password (if credential has password)
+      if (credential?.password_hash) {
+        if (!input.currentPassword) throw new ApiError(400, '请输入当前密码，或通过短信验证码修改');
+        if (!(await verifyPassword(input.currentPassword, credential.password_hash))) throw new ApiError(403, '当前密码不正确');
+      }
+    }
+
+    await setPasswordCredential(client, { userId: req.user.id, password: input.newPassword });
+    await revokeUserSessions(client, req.user.id, { exceptSessionId: req.authSessionId || null, reason: 'password_changed' });
+  });
+  await recordEvent(req, { userId: req.user.id, eventType: 'auth.password.changed', entityType: 'user', entityId: req.user.id });
+  res.json({ success: true });
+}));
+
+router.post('/me/contacts/bind', requireAuth, asyncHandler(async (req, res) => {
+  const input = z.object({ channel: z.enum(['phone','email']), destination: z.string().trim().max(254), code: z.string().regex(/^\d{6}$/) }).parse(req.body);
+  const contact = await withTransaction(async (client) => {
+    const challenge = await consumeChallenge(client, { ...input, purpose: 'bind' });
+    if (!challenge) throw new ApiError(400, '验证码错误或已过期，请重新获取');
+    const saved = await upsertVerifiedContact(client, { userId: req.user.id, type: input.channel, value: input.destination });
+    const normalized = normalizeContact(input.channel, input.destination);
+    await client.query(input.channel === 'phone' ? 'update users set phone=$2,updated_at=now() where id=$1' : 'update users set email=$2,updated_at=now() where id=$1', [req.user.id, normalized]);
+    return saved;
+  });
+  await recordEvent(req, { userId: req.user.id, eventType: 'auth.contact.bound', entityType: 'user_contact', entityId: contact.id, metadata: { type: input.channel } });
+  res.json({ success: true, contact: { ...contact, contact_value: maskContact(input.channel, contact.contact_value) } });
+}));
+
+router.get('/me/sessions', requireAuth, asyncHandler(async (req, res) => {
+  if (req.devMemoryAuth) { res.json({ success: true, items: [], currentSessionId: null }); return; }
+  res.json({ success: true, items: await withTransaction((client) => listUserSessions(client, req.user.id)), currentSessionId: req.authSessionId || null });
+}));
+router.delete('/me/sessions/:id', requireAuth, asyncHandler(async (req, res) => {
+  const result = await query("update user_sessions set revoked_at=now(),revoke_reason='user_revoked' where id=$1 and user_id=$2 and revoked_at is null", [req.params.id, req.user.id]);
+  if (!result.rowCount) throw new ApiError(404, '设备会话不存在');
+  res.json({ success: true });
+}));
+router.delete('/me/sessions', requireAuth, asyncHandler(async (req, res) => {
+  if (!req.devMemoryAuth) await withTransaction((client) => revokeUserSessions(client, req.user.id, { exceptSessionId: req.authSessionId || null, reason: 'user_logout_all' }));
+  res.json({ success: true });
+}));
+
 router.get('/me', requireAuth, asyncHandler(async (req, res) => {
   if (req.devMemoryAuth) {
     res.json({
@@ -403,11 +508,15 @@ router.get('/me', requireAuth, asyncHandler(async (req, res) => {
     return;
   }
 
-  const usage = await withTransaction((client) => getUsage(client, req.user.id));
+  const { usage, credits } = await withTransaction(async (client) => ({
+    usage: await getUsage(client, req.user.id),
+    credits: await getCreditAccount(client, req.user.id),
+  }));
   res.json({
     success: true,
     user: req.user,
     usage,
+    credits,
     limits: planLimits[req.user.plan] || planLimits.free,
   });
 }));
@@ -415,15 +524,16 @@ router.get('/me', requireAuth, asyncHandler(async (req, res) => {
 // Export application data without credentials or third-party raw profiles.
 router.get('/me/export', requireAuth, asyncHandler(async (req, res) => {
   if (req.devMemoryAuth) {
-    res.json({ success: true, exportedAt: new Date().toISOString(), user: req.user, usage: getDevUsage(req.user.id), resumeOptimizations: listDevResumeOptimizations(req.user.id), orders: [], interviewReviews: [] });
+    res.json({ success: true, exportedAt: new Date().toISOString(), user: req.user, usage: getDevUsage(req.user.id), resumeOptimizations: listDevResumeOptimizations(req.user.id), atsAssessments: listDevAtsAssessments(req.user.id), orders: [], interviewReviews: [] });
     return;
   }
-  const [optimizations, orders, reviews] = await Promise.all([
-    query('select id, job_title, company, job_requirements, resume_content, optimize_mode, model, optimized_content, highlighted_content, keywords, improvements, match_score, status, created_at from resume_optimizations where user_id = $1 order by created_at desc', [req.user.id]),
+  const [atsAssessments, optimizations, orders, reviews] = await Promise.all([
+    query('select id, job_title, company, job_requirements, resume_content, model, overall_score, report, created_at from ats_assessments where user_id = $1 order by created_at desc', [req.user.id]),
+    query('select id, job_title, company, job_requirements, resume_content, optimize_mode, model, optimized_content, highlighted_content, keywords, improvements, match_score, ats_analysis, status, created_at from resume_optimizations where user_id = $1 order by created_at desc', [req.user.id]),
     query('select id, plan, billing_cycle, amount, currency, provider, status, contact, remark, admin_note, approved_at, created_at, updated_at from orders where user_id = $1 order by created_at desc', [req.user.id]),
     query('select r.id, r.company, r.position, r.industry, r.interview_date, r.model, r.overall_rating, r.summary, r.improvements, r.status, r.created_at, q.id as question_id, q.question, q.answer, q.score, q.analysis, q.suggestion from interview_reviews r left join interview_review_questions q on q.review_id = r.id where r.user_id = $1 order by r.created_at desc, q.created_at asc', [req.user.id]),
   ]);
-  res.json({ success: true, exportedAt: new Date().toISOString(), user: req.user, resumeOptimizations: optimizations.rows, orders: orders.rows, interviewReviews: reviews.rows });
+  res.json({ success: true, exportedAt: new Date().toISOString(), user: req.user, resumeOptimizations: optimizations.rows, atsAssessments: atsAssessments.rows, orders: orders.rows, interviewReviews: reviews.rows });
 }));
 
 router.delete('/me/data', requireAuth, asyncHandler(async (req, res) => {
@@ -434,6 +544,7 @@ router.delete('/me/data', requireAuth, asyncHandler(async (req, res) => {
   }
   await withTransaction(async (client) => {
     await client.query('delete from resume_optimizations where user_id = $1', [req.user.id]);
+    await client.query('delete from ats_assessments where user_id = $1', [req.user.id]);
     await client.query('delete from interview_reviews where user_id = $1', [req.user.id]);
   });
   res.json({ success: true });
@@ -466,6 +577,94 @@ router.delete('/me', requireAuth, asyncHandler(async (req, res) => {
   res.json({ success: true });
 }));
 
+router.post('/ats-assessments', rateLimit({ windowMs: 60_000, max: 10, message: 'ATS 评估请求过于频繁，请稍后再试' }), requireAuth, asyncHandler(async (req, res) => {
+  const input = atsAssessmentSchema.parse(req.body);
+  assertModelAllowed(req.user, input.model);
+  const reservation = await reserveResumeUsage(req);
+  let result;
+  try {
+    result = await assessResumeWithAi(input);
+  } catch (error) {
+    await refundResumeUsage(req, reservation);
+    throw error;
+  }
+
+  const { extractedResumeContent, model, ...report } = result;
+  const originalContent = extractedResumeContent || input.resumeContent;
+  try {
+    const saved = req.devMemoryAuth
+      ? saveDevAtsAssessment(req.user.id, {
+        job_title: input.jobTitle || null,
+        company: input.company || null,
+        job_requirements: input.jobRequirements,
+        resume_content: originalContent,
+        model,
+        overall_score: report.overallScore,
+        report,
+      })
+      : await withTransaction(async (client) => {
+        const insert = await client.query(
+          `insert into ats_assessments
+           (user_id, job_title, company, job_requirements, resume_content, model, overall_score, report)
+           values ($1,$2,$3,$4,$5,$6,$7,$8)
+           returning id, created_at`,
+          [
+            req.user.id,
+            input.jobTitle || null,
+            input.company || null,
+            input.jobRequirements,
+            originalContent,
+            model,
+            report.overallScore,
+            JSON.stringify(report),
+          ],
+        );
+        return insert.rows[0];
+      });
+
+    if (!req.devMemoryAuth) {
+      await recordEvent(req, {
+        userId: req.user.id,
+        eventType: 'resume.ats_assessed',
+        entityType: 'ats_assessment',
+        entityId: saved.id,
+        metadata: { model, overallScore: report.overallScore },
+      });
+    }
+    res.status(201).json({
+      success: true,
+      assessment: {
+        id: saved.id,
+        createdAt: saved.created_at,
+        originalContent,
+        jobTitle: input.jobTitle || null,
+        company: input.company || null,
+        model,
+        ...report,
+      },
+    });
+  } catch (error) {
+    await refundResumeUsage(req, reservation);
+    throw error;
+  }
+}));
+
+router.get('/ats-assessments', requireAuth, asyncHandler(async (req, res) => {
+  if (req.devMemoryAuth) {
+    res.json({ success: true, items: listDevAtsAssessments(req.user.id) });
+    return;
+  }
+  const result = await query(
+    `select id, job_title, company, job_requirements, resume_content, model, overall_score, report, created_at
+     from ats_assessments
+     where user_id = $1
+     order by created_at desc
+     limit 100`,
+    [req.user.id],
+  );
+  res.json({ success: true, items: result.rows });
+}));
+
 router.post('/resume-optimizations', rateLimit({ windowMs: 60_000, max: 10, message: 'AI 简历优化请求过于频繁，请稍后再试' }), requireAuth, asyncHandler(async (req, res) => {
   const input = optimizeSchema.parse(req.body);
   assertModelAllowed(req.user, input.model);
@@ -485,7 +684,8 @@ router.post('/resume-optimizations', rateLimit({ windowMs: 60_000, max: 10, mess
     highlightedContent: result.highlightedContent ? String(result.highlightedContent) : null,
     keywords: Array.isArray(result.keywords) ? result.keywords.map(String) : [],
     improvements: Array.isArray(result.improvements) ? result.improvements.map(String) : [],
-    matchScore: result.matchScore != null && result.matchScore !== '' && Number.isFinite(Number(result.matchScore)) ? Math.max(0, Math.min(100, Number(result.matchScore))) : 0,
+    matchScore: Number.isFinite(Number(result.atsAnalysis?.overallScore)) ? Number(result.atsAnalysis.overallScore) : (result.matchScore != null && result.matchScore !== '' && Number.isFinite(Number(result.matchScore)) ? Math.max(0, Math.min(100, Number(result.matchScore))) : 0),
+    atsAnalysis: result.atsAnalysis && typeof result.atsAnalysis === 'object' ? result.atsAnalysis : {},
     mode: input.optimizeMode,
     model: String(result.model || input.model),
   };
@@ -509,13 +709,14 @@ router.post('/resume-optimizations', rateLimit({ windowMs: 60_000, max: 10, mess
         keywords: normalized.keywords,
         improvements: normalized.improvements,
         match_score: normalized.matchScore,
+        ats_analysis: normalized.atsAnalysis,
       })
       : await withTransaction(async (client) => {
         const insert = await client.query(
           `insert into resume_optimizations
            (user_id, job_requirements, resume_content, optimize_mode, model, optimized_content,
-            highlighted_content, keywords, improvements, match_score, status, job_title, company)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'completed',$11,$12)
+            highlighted_content, keywords, improvements, match_score, ats_analysis, status, job_title, company)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12,$13)
            returning id, created_at`,
           [
             req.user.id,
@@ -528,6 +729,7 @@ router.post('/resume-optimizations', rateLimit({ windowMs: 60_000, max: 10, mess
             JSON.stringify(normalized.keywords),
             JSON.stringify(normalized.improvements),
             normalized.matchScore,
+            JSON.stringify(normalized.atsAnalysis),
             input.jobTitle || null,
             input.company || null,
           ],
@@ -606,6 +808,16 @@ router.post('/orders/manual', requireAuth, asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, order });
 }));
 
+router.get('/credits', requireAuth, asyncHandler(async (req, res) => {
+  if (req.devMemoryAuth) { res.json({ success: true, account: { balance: 0, lifetime_earned: 0, lifetime_spent: 0 }, items: [] }); return; }
+  const [account, transactions] = await Promise.all([
+    withTransaction((client) => getCreditAccount(client, req.user.id)),
+    query(`select id, amount, balance_after, transaction_type, reason, reference_type, reference_id, created_at
+           from credit_transactions where user_id=$1 order by created_at desc limit 100`, [req.user.id]),
+  ]);
+  res.json({ success: true, account, items: transactions.rows });
+}));
+
 router.get('/orders', requireAuth, asyncHandler(async (req, res) => {
   const result = await query(
     `select id, plan, billing_cycle, amount, currency, provider, status, contact, remark, admin_note, approved_at, created_at, updated_at
@@ -625,7 +837,7 @@ router.get('/resume-optimizations', requireAuth, asyncHandler(async (req, res) =
   }
   const result = await query(
     `select id, job_title, company, job_requirements, resume_content, optimize_mode, model,
-            optimized_content, highlighted_content, keywords, improvements, match_score, status, created_at
+            optimized_content, highlighted_content, keywords, improvements, match_score, ats_analysis, status, created_at
      from resume_optimizations
      where user_id = $1
      order by created_at desc
@@ -760,120 +972,5 @@ router.get('/interview-reviews', requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-router.patch('/admin/users/:id/plan', requireAdmin, asyncHandler(async (req, res) => {
-  const input = z.object({ plan: z.enum(['free', 'pro', 'ultimate']) }).parse(req.body);
-  const result = await query(
-    'update users set plan = $1, updated_at = now() where id = $2 returning id, email, display_name, plan, created_at',
-    [input.plan, req.params.id],
-  );
-  if (result.rowCount === 0) throw new ApiError(404, '用户不存在');
-  await recordEvent(req, {
-    userId: req.params.id,
-    eventType: 'admin.user.plan_updated',
-    entityType: 'user',
-    entityId: req.params.id,
-    metadata: { plan: input.plan },
-  });
-  res.json({ success: true, user: result.rows[0] });
-}));
-
-router.get('/admin/data', requireAdmin, asyncHandler(async (req, res) => {
-  const type = z.enum(['users', 'orders', 'events', 'optimizations']).default('users').parse(req.query.type || 'users');
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
-  const search = String(req.query.search || '').trim();
-
-  if (type === 'users') {
-    const result = await query(
-      `select u.id, u.email, u.display_name, u.plan, u.created_at, u.updated_at,
-              coalesce(s.provider, '') as social_provider,
-              coalesce(s.nickname, '') as social_nickname
-       from users u
-       left join user_social_accounts s on s.user_id = u.id
-       where $1 = '' or u.email ilike '%' || $1 || '%' or u.display_name ilike '%' || $1 || '%' or s.nickname ilike '%' || $1 || '%'
-       order by u.created_at desc
-       limit $2`,
-      [search, limit],
-    );
-    res.json({ success: true, type, items: result.rows });
-    return;
-  }
-
-  if (type === 'orders') {
-    const result = await query(
-      `select o.id, o.plan, o.billing_cycle, o.amount, o.currency, o.provider, o.status,
-              o.contact, o.remark, o.admin_note, o.approved_at, o.created_at, o.updated_at,
-              u.email, u.display_name
-       from orders o
-       join users u on u.id = o.user_id
-       where $1 = '' or u.email ilike '%' || $1 || '%' or o.contact ilike '%' || $1 || '%' or o.status = $1
-       order by o.created_at desc
-       limit $2`,
-      [search, limit],
-    );
-    res.json({ success: true, type, items: result.rows });
-    return;
-  }
-
-  if (type === 'events') {
-    const result = await query(
-      `select e.id, e.event_type, e.entity_type, e.entity_id, e.metadata, e.ip, e.user_agent, e.created_at,
-              u.email, u.display_name
-       from app_events e
-       left join users u on u.id = e.user_id
-       where $1 = '' or e.event_type ilike '%' || $1 || '%' or u.email ilike '%' || $1 || '%'
-       order by e.created_at desc
-       limit $2`,
-      [search, limit],
-    );
-    res.json({ success: true, type, items: result.rows });
-    return;
-  }
-
-  const result = await query(
-    `select r.id, r.optimize_mode, r.model, r.match_score, r.status, r.created_at,
-            left(r.job_requirements, 240) as job_requirements_preview,
-            u.email, u.display_name
-     from resume_optimizations r
-     join users u on u.id = r.user_id
-     where $1 = '' or u.email ilike '%' || $1 || '%' or r.optimize_mode = $1
-     order by r.created_at desc
-     limit $2`,
-    [search, limit],
-  );
-  res.json({ success: true, type, items: result.rows });
-}));
-
-router.patch('/admin/orders/:id', requireAdmin, asyncHandler(async (req, res) => {
-  const input = z.object({
-    status: z.enum(['pending', 'approved', 'rejected', 'cancelled']),
-    adminNote: z.string().trim().max(500).optional().default(''),
-  }).parse(req.body);
-
-  const saved = await withTransaction(async (client) => {
-    const orderResult = await client.query(
-      `update orders
-       set status = $1, admin_note = $2, approved_at = case when $1 = 'approved' then now() else approved_at end, updated_at = now()
-       where id = $3
-       returning id, user_id, plan, billing_cycle, amount, currency, provider, status, contact, remark, admin_note, approved_at, created_at, updated_at`,
-      [input.status, input.adminNote, req.params.id],
-    );
-    if (orderResult.rowCount === 0) throw new ApiError(404, '订单不存在');
-    const order = orderResult.rows[0];
-    if (input.status === 'approved') {
-      await client.query('update users set plan = $1, updated_at = now() where id = $2', [order.plan, order.user_id]);
-    }
-    return order;
-  });
-
-  await recordEvent(req, {
-    userId: saved.user_id,
-    eventType: `admin.order.${input.status}`,
-    entityType: 'order',
-    entityId: saved.id,
-    metadata: { plan: saved.plan, adminNote: input.adminNote },
-  });
-
-  res.json({ success: true, order: saved });
-}));
 
 export default router;

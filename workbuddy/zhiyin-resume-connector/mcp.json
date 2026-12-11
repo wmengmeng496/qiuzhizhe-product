@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "zhiyin-resume": {
+      "type": "streamableHttp",
+      "url": "https://www.qiuzhijianli.xyz/api/mcp",
+      "timeout": 30000
+    }
+  }
+}

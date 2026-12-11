@@ -1,5 +1,6 @@
 import { Link, useNavigate } from 'react-router-dom';
-import { clearSession, deleteAccount, deleteAccountData, exportAccountData, getStoredUser, listOAuthConnections, revokeOAuthConnection } from '@/lib/api';
+import { clearSession, deleteAccount, deleteAccountData, exportAccountData, getStoredUser, listOAuthConnections, logoutSession, revokeOAuthConnection } from '@/lib/api';
+import AccountSecurityPanel from '@/components/account/AccountSecurityPanel';
 import type { OAuthConnection } from '@/lib/api';
 import { useEffect, useState } from 'react';
 
@@ -22,7 +23,7 @@ function formatDate(value: string) {
 
 export default function AccountPage() {
   const navigate = useNavigate();
-  const user = getStoredUser();
+  const [user, setUser] = useState(getStoredUser());
   const [accountAction, setAccountAction] = useState('');
   const [accountError, setAccountError] = useState('');
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -33,14 +34,22 @@ export default function AccountPage() {
   const [connectionLoading, setConnectionLoading] = useState(true);
 
   useEffect(() => {
+    const handleAuthChange = () => {
+      setUser(getStoredUser());
+    };
+    window.addEventListener('auth-change', handleAuthChange);
+    return () => window.removeEventListener('auth-change', handleAuthChange);
+  }, []);
+
+  useEffect(() => {
     listOAuthConnections()
       .then((response) => setConnections(response.connections))
       .catch(() => setConnections([]))
       .finally(() => setConnectionLoading(false));
   }, []);
 
-  const handleLogout = () => {
-    clearSession();
+  const handleLogout = async () => {
+    try { await logoutSession(); } catch { clearSession(); }
     window.location.href = '/auth?redirect=/workspace';
   };
 
@@ -130,6 +139,8 @@ export default function AccountPage() {
             <p className="mt-2 text-sm leading-6 text-slate-500">账号信息保存在当前登录会话中。</p>
           </div>
         </section>
+
+        <AccountSecurityPanel />
 
         <section className="rounded-lg border border-slate-200 bg-white p-5">
           <h2 className="text-lg font-black text-slate-950">WorkBuddy 连接</h2>

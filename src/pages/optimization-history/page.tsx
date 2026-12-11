@@ -464,7 +464,7 @@ export default function OptimizationHistoryPage() {
                   <i className="ri-inbox-line text-slate-300 text-2xl" />
                 </div>
                 <p className="text-sm text-slate-400">暂无记录</p>
-                <p className="text-xs text-slate-400 mt-1">去求职工作台开始你的第一次优化吧</p>
+                <p className="text-xs text-slate-400 mt-1">去求职工作台开始你的第一次简历优化吧</p>
               </div>
             )}
           </section>

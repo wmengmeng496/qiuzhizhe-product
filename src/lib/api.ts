@@ -11,12 +11,13 @@ export interface CurrentUser {
   displayName: string;
   plan: 'free' | 'pro' | 'ultimate';
   createdAt: string;
+  mustChangePassword?: boolean;
 }
 
 export interface AuthResponse {
   success: true;
   user: CurrentUser;
-  token: string;
+  token?: string;
 }
 
 export function getToken(): string {
@@ -32,8 +33,9 @@ export function getStoredUser(): CurrentUser | null {
   }
 }
 
-export function setSession(token: string, user: CurrentUser) {
-  localStorage.setItem(TOKEN_KEY, token);
+export function setSession(token: string | undefined, user: CurrentUser) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
   window.dispatchEvent(new Event('auth-change'));
 }
@@ -73,7 +75,7 @@ export function clearUserLocalData(userId: string) {
 }
 
 export async function exportAccountData() {
-  return apiRequest<{ success: true; exportedAt: string; user: CurrentUser; usage: unknown; resumeOptimizations: unknown[]; orders: unknown[]; interviewReviews: unknown[] }>('/me/export');
+  return apiRequest<{ success: true; exportedAt: string; user: CurrentUser; usage: unknown; resumeOptimizations: unknown[]; atsAssessments: unknown[]; orders: unknown[]; interviewReviews: unknown[] }>('/me/export');
 }
 
 export async function deleteAccountData() {
@@ -101,6 +103,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: 'include',
     ...options,
     headers,
   });
@@ -170,6 +173,54 @@ export async function register(
   return data;
 }
 
+export type AuthChannel = 'phone' | 'email';
+export type AuthPurpose = 'login' | 'register' | 'reset' | 'bind';
+
+export async function sendAuthChallenge(channel: AuthChannel, destination: string, purpose: AuthPurpose) {
+  return apiRequest<{ success: true; message: string }>('/auth/v2/challenge', { method: 'POST', body: JSON.stringify({ channel, destination, purpose }) });
+}
+export async function registerVerified(payload: { channel: AuthChannel; destination: string; code: string; password: string; displayName?: string; termsAccepted: true }) {
+  const data = await apiRequest<AuthResponse>('/auth/v2/register', { method: 'POST', body: JSON.stringify({ ...payload, agreementVersion: '2026-07-24' }) }); setSession(data.token, data.user); return data;
+}
+export async function loginWithPasswordV2(channel: AuthChannel, destination: string, password: string) {
+  const data = await apiRequest<AuthResponse>('/auth/v2/login/password', { method: 'POST', body: JSON.stringify({ channel, destination, password }) }); setSession(data.token, data.user); return data;
+}
+export async function loginWithCode(channel: AuthChannel, destination: string, code: string) {
+  const data = await apiRequest<AuthResponse>('/auth/v2/login/code', { method: 'POST', body: JSON.stringify({ channel, destination, code }) }); setSession(data.token, data.user); return data;
+}
+export async function resetPasswordVerified(channel: AuthChannel, destination: string, code: string, password: string) {
+  const data = await apiRequest<AuthResponse>('/auth/v2/password/reset', { method: 'POST', body: JSON.stringify({ channel, destination, code, password }) }); setSession(data.token, data.user); return data;
+}
+export async function logoutSession() { await apiRequest<{ success: true }>('/auth/v2/logout', { method: 'POST' }); clearSession(); }
+
+export interface SecurityContact { id: string; contact_type: AuthChannel; contact_value: string; verified_at: string | null; is_primary: boolean; created_at: string }
+export interface SecuritySession { id: string; device_name: string; ip: string; user_agent: string; last_seen_at: string; created_at: string; absolute_expires_at: string }
+export interface AccountSecurity { contacts: SecurityContact[]; identities: Array<{ id:string;provider:string;display_name:string;avatar_url:string;created_at:string }>; sessions: SecuritySession[]; hasPassword:boolean;mustChangePassword:boolean;currentSessionId:string|null }
+export async function getAccountSecurity(){return apiRequest<{success:true}&AccountSecurity>('/me/security');}
+export async function changePassword(payload: { currentPassword?: string; newPassword: string; code?: string }) {
+  const data = await apiRequest<{ success: true }>('/me/password/change', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  const user = getStoredUser();
+  if (user) setSession(undefined, { ...user, mustChangePassword: false });
+  return data;
+}
+export async function bindContact(channel: AuthChannel, destination: string, code: string) {
+  const data = await apiRequest<{ success: true; contact: SecurityContact }>('/me/contacts/bind', {
+    method: 'POST',
+    body: JSON.stringify({ channel, destination, code }),
+  });
+  const user = getStoredUser();
+  if (user) {
+    if (channel === 'phone') setSession(undefined, { ...user, phone: destination });
+    else if (channel === 'email') setSession(undefined, { ...user, email: destination });
+  }
+  return data;
+}
+export async function revokeSession(id:string){return apiRequest<{success:true}>('/me/sessions/'+encodeURIComponent(id),{method:'DELETE'});}
+export async function revokeOtherSessions(){return apiRequest<{success:true}>('/me/sessions',{method:'DELETE'});}
+
 export interface OAuthConnection {
   client_id: string;
   client_name: string;
@@ -198,6 +249,8 @@ export async function authorizeWorkBuddy(payload: {
   });
 }
 
+export async function linkWechatByPhone(transactionId:string,phone:string,code:string){const data=await apiRequest<AuthResponse>('/auth/v2/wechat/link',{method:'POST',body:JSON.stringify({transactionId,phone,code})});setSession(data.token,data.user);return data;}
+
 export async function getWechatLoginConfig(redirect = '/') {
   return apiRequest<{ success: true; enabled: boolean; startUrl: string | null }>(
     `/auth/wechat/config?redirect=${encodeURIComponent(redirect)}`,
@@ -208,6 +261,7 @@ export async function getMe() {
   return apiRequest<{
     success: true;
     user: CurrentUser;
+    credits: { balance: number; lifetime_earned: number; lifetime_spent: number };
     usage: {
       resume_optimize_used: number;
       interview_review_used: number;
@@ -219,6 +273,10 @@ export async function getMe() {
       allowedModels: string[];
     };
   }>('/me');
+}
+
+export async function getCredits() {
+  return apiRequest<{ success: true; account: { balance: number; lifetime_earned: number; lifetime_spent: number }; items: Array<{ id: number; amount: number; balance_after: number; transaction_type: string; reason: string; created_at: string }> }>('/credits');
 }
 
 export interface FetchedJobDescription {
@@ -272,14 +330,13 @@ export async function listOrders() {
   return data.items;
 }
 
-export type AdminDataType = 'users' | 'orders' | 'events' | 'optimizations';
-
 export async function adminRequest<T>(path: string, adminToken: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('Content-Type', 'application/json');
-  headers.set('x-admin-token', adminToken);
+  if (adminToken) headers.set('x-admin-session', adminToken);
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: 'include',
     ...options,
     headers,
   });
@@ -288,26 +345,4 @@ export async function adminRequest<T>(path: string, adminToken: string, options:
     throw new Error(data?.error || `请求失败：${response.status}`);
   }
   return data as T;
-}
-
-export async function listAdminData(type: AdminDataType, adminToken: string, search = '', limit = 50) {
-  const params = new URLSearchParams({ type, search, limit: String(limit) });
-  const data = await adminRequest<{ success: true; type: AdminDataType; items: Record<string, unknown>[] }>(
-    `/admin/data?${params.toString()}`,
-    adminToken,
-  );
-  return data.items;
-}
-
-export async function updateAdminOrder(
-  id: string,
-  adminToken: string,
-  status: 'pending' | 'approved' | 'rejected' | 'cancelled',
-  adminNote = '',
-) {
-  const data = await adminRequest<{ success: true; order: Record<string, unknown> }>(`/admin/orders/${id}`, adminToken, {
-    method: 'PATCH',
-    body: JSON.stringify({ status, adminNote }),
-  });
-  return data.order;
 }

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { rateLimit } from '../src/rate-limit.js';
 import { consumeDevResumeUsage, deleteDevUserData, getDevUsage, listDevResumeOptimizations, saveDevResumeOptimization } from '../src/dev-store.js';
 import { optimizeSchema } from '../src/routes.js';
-import { planLimits } from '../src/config.js';
+import { config, planLimits, smsConfigStatus } from '../src/config.js';
 import { normalizeAuthInput } from '../src/auth.js';
-import { storeVerificationCode, verifyCode } from '../src/sms.js';
+import { deliverSmsCode, storeVerificationCode, verifyCode } from '../src/sms.js';
 
 function request(ip = '127.0.0.1') {
   return { ip };
@@ -34,7 +34,7 @@ test('rate limits are isolated per middleware instance', () => {
   assert.equal(secondNext, 1);
 });
 
-test('registration accepts phone or email with password and no verification code', () => {
+test('legacy account parser normalizes phone and email input', () => {
   const common = { password: 'secret123', termsAccepted: true, agreementVersion: '2026-07-24' };
   assert.equal(normalizeAuthInput({ ...common, account: '13800138000' }).phone, '13800138000');
   assert.equal(normalizeAuthInput({ ...common, account: 'USER@example.com' }).email, 'user@example.com');
@@ -60,6 +60,65 @@ test('SMS codes expire and are invalidated after five failed attempts', () => {
     assert.equal(verifyCode(phone, '000000', 'reset'), false);
   }
   assert.equal(verifyCode(phone, '654321', 'reset'), false);
+});
+
+test('Alibaba Cloud SMS requests use the approved sign and template', async () => {
+  const original = { ...config.sms };
+  config.sms.signName = 'approved-sign';
+  config.sms.templateCode = 'SMS_APPROVED';
+  try {
+    let sentRequest;
+    const result = await deliverSmsCode('13800138000', '123456', {
+      smsClient: { sendSms: async (request) => { sentRequest = request; return { body: { code: 'OK', requestId: 'request-1' } }; } },
+    });
+    assert.equal(sentRequest.phoneNumbers, '13800138000');
+    assert.equal(sentRequest.signName, 'approved-sign');
+    assert.equal(sentRequest.templateCode, 'SMS_APPROVED');
+    assert.equal(sentRequest.templateParam, JSON.stringify({ code: '123456' }));
+    assert.equal(result.requestId, 'request-1');
+  } finally {
+    Object.assign(config.sms, original);
+  }
+});
+
+test('SMS configuration rejects empty and placeholder values', () => {
+  const original = { ...config.sms };
+  try {
+    Object.assign(config.sms, {
+      accessKeyId: 'replace-with-sms-ram-access-key-id',
+      accessKeySecret: '<secret>',
+      signName: '',
+      templateCode: 'SMS_APPROVED',
+    });
+    assert.equal(smsConfigStatus().configured, false);
+    assert.deepEqual(smsConfigStatus().missing, [
+      'ALIBABA_CLOUD_ACCESS_KEY_ID',
+      'ALIBABA_CLOUD_ACCESS_KEY_SECRET',
+      'ALIBABA_CLOUD_SMS_SIGN_NAME',
+    ]);
+    Object.assign(config.sms, {
+      accessKeyId: 'test-access-key',
+      accessKeySecret: 'test-access-secret',
+      signName: 'approved-sign',
+      templateCode: 'SMS_APPROVED',
+    });
+    assert.deepEqual(smsConfigStatus(), { configured: true, missing: [] });
+  } finally {
+    Object.assign(config.sms, original);
+  }
+});
+
+test('Alibaba Cloud SMS errors are converted to safe API errors', async () => {
+  await assert.rejects(
+    deliverSmsCode('13800138000', '123456', {
+      smsClient: { sendSms: async () => ({ body: { code: 'isv.BUSINESS_LIMIT_CONTROL', message: 'provider detail' } }) },
+    }),
+    (error) => error.status === 429 && !error.message.includes('provider detail'),
+  );
+  await assert.rejects(
+    deliverSmsCode('13800138000', 'not-a-code', { smsClient: { sendSms: async () => ({}) } }),
+    (error) => error.status === 500,
+  );
 });
 
 test('data deletion clears content but preserves development quota usage', () => {

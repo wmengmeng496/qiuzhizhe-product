@@ -3,7 +3,6 @@ import { Navigate, useLocation } from "react-router-dom";
 import NotFound from "../pages/NotFound";
 import Landing from "../pages/landing/page";
 import Home from "../pages/home/page";
-import ResumeOptimizer from "../pages/resume-optimizer/page";
 import InterviewPrep from "../pages/interview-prep/page";
 import OptimizationHistory from "../pages/optimization-history/page";
 import Membership from "../pages/membership/page";
@@ -13,6 +12,7 @@ import CareerAssets from "../pages/career-assets/page";
 import Account from "../pages/account/page";
 import LegalPage from "../pages/legal/page";
 import OAuthAuthorizePage from "../pages/oauth-authorize/page";
+import AdminPage from "../pages/admin/page";
 import { getStoredUser } from "../lib/api";
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -35,7 +35,7 @@ const routes: RouteObject[] = [
   },
   {
     path: "/resume-optimizer",
-    element: <RequireAuth><ResumeOptimizer /></RequireAuth>,
+    element: <RequireAuth><Navigate to="/workspace" replace /></RequireAuth>,
   },
   {
     path: "/interview-prep",
@@ -60,6 +60,10 @@ const routes: RouteObject[] = [
   {
     path: "/account",
     element: <RequireAuth><Account /></RequireAuth>,
+  },
+  {
+    path: "/admin",
+    element: <AdminPage />,
   },
   {
     path: "/auth",

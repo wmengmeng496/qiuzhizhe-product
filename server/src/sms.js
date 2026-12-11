@@ -1,7 +1,7 @@
 import Dysmsapi20170525, * as $Dysmsapi20170525 from '@alicloud/dysmsapi20170525';
 import * as $OpenApi from '@alicloud/openapi-client';
 import { randomInt } from 'node:crypto';
-import { config } from './config.js';
+import { config, smsConfigStatus } from './config.js';
 import { ApiError } from './errors.js';
 
 const codes = new Map();
@@ -9,7 +9,7 @@ const lastSent = new Map();
 const failedAttempts = new Map();
 const MAX_VERIFY_ATTEMPTS = 5;
 const CODE_TTL_MS = 5 * 60_000;
-const PURPOSES = new Set(['login', 'reset']);
+const PURPOSES = new Set(['login', 'register', 'reset', 'bind']);
 
 function codeKey(phone, purpose) {
   return `${purpose}:${phone}`;
@@ -22,14 +22,42 @@ function readPurpose(value) {
 }
 
 function client() {
-  if (!config.sms.accessKeyId || !config.sms.accessKeySecret || !config.sms.signName || !config.sms.templateCode) {
-    throw new ApiError(503, '短信服务尚未配置，请联系管理员');
-  }
+  const status = smsConfigStatus();
+  if (!status.configured) throw new ApiError(503, '短信服务尚未配置，请联系管理员', { missing: status.missing });
   return new Dysmsapi20170525(new $OpenApi.Config({
     accessKeyId: config.sms.accessKeyId,
     accessKeySecret: config.sms.accessKeySecret,
     endpoint: config.sms.endpoint,
   }));
+}
+
+function smsProviderError(code) {
+  const normalized = String(code || '').toUpperCase();
+  if (normalized.includes('BUSINESS_LIMIT_CONTROL')) return new ApiError(429, '验证码发送过于频繁，请稍后再试');
+  if (normalized.includes('MOBILE_NUMBER_ILLEGAL')) return new ApiError(400, '请输入有效的 11 位手机号');
+  if (normalized.includes('SIGNATURE') || normalized.includes('TEMPLATE') || normalized.includes('ACCESSKEY') || normalized.includes('FORBIDDEN')) {
+    return new ApiError(503, '短信服务配置异常，请联系管理员');
+  }
+  return new ApiError(502, '短信发送失败，请稍后重试');
+}
+
+export async function deliverSmsCode(phone, code, { smsClient } = {}) {
+  if (!/^1[3-9]\d{9}$/.test(String(phone || ''))) throw new ApiError(400, '请输入有效的 11 位手机号');
+  if (!/^\d{6}$/.test(String(code || ''))) throw new ApiError(500, '验证码生成失败');
+  const request = new $Dysmsapi20170525.SendSmsRequest({
+    phoneNumbers: phone,
+    signName: config.sms.signName,
+    templateCode: config.sms.templateCode,
+    templateParam: JSON.stringify({ code }),
+  });
+  try {
+    const result = await (smsClient || client()).sendSms(request);
+    if (result.body?.code && result.body.code !== 'OK') throw smsProviderError(result.body.code);
+    return { requestId: result.body?.requestId || '' };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw smsProviderError(error?.code || error?.data?.Code);
+  }
 }
 
 export async function sendCode(req, res) {
@@ -40,14 +68,7 @@ export async function sendCode(req, res) {
   const now = Date.now();
   if (now - (lastSent.get(phone) || 0) < 60_000) throw new ApiError(429, '验证码发送过于频繁，请稍后再试');
   const code = String(randomInt(100000, 1000000));
-  const request = new $Dysmsapi20170525.SendSmsRequest({
-    phoneNumbers: phone,
-    signName: config.sms.signName,
-    templateCode: config.sms.templateCode,
-    templateParam: JSON.stringify({ code }),
-  });
-  const result = await client().sendSms(request);
-  if (result.body?.code && result.body.code !== 'OK') throw new ApiError(502, result.body.message || '短信发送失败');
+  await deliverSmsCode(phone, code);
   codes.set(key, { code, expiresAt: now + CODE_TTL_MS });
   failedAttempts.delete(key);
   lastSent.set(phone, now);

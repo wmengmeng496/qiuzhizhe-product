@@ -62,11 +62,97 @@ create table if not exists resume_optimizations (
   keywords jsonb not null default '[]'::jsonb,
   improvements jsonb not null default '[]'::jsonb,
   match_score integer not null default 0,
+  ats_analysis jsonb not null default '{}'::jsonb,
   status text not null default 'completed',
   created_at timestamptz not null default now()
 );
+alter table resume_optimizations add column if not exists ats_analysis jsonb not null default '{}'::jsonb;
+
 create index if not exists resume_optimizations_user_created_idx
   on resume_optimizations (user_id, created_at desc);
+
+create table if not exists ats_assessments (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users(id) on delete cascade,
+  job_title text,
+  company text,
+  job_requirements text not null,
+  resume_content text not null,
+  model text not null,
+  overall_score integer not null default 0 check (overall_score between 0 and 100),
+  report jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+create index if not exists ats_assessments_user_created_idx
+  on ats_assessments (user_id, created_at desc);
+
+create table if not exists ai_provider_configs (
+  id uuid primary key default gen_random_uuid(),
+  provider text not null,
+  name text not null,
+  base_url text not null,
+  default_model text not null,
+  api_key_encrypted text not null default '',
+  enabled boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists job_categories (
+  id text primary key,
+  name text not null,
+  description text not null default '',
+  common_keywords jsonb not null default '[]'::jsonb,
+  enabled boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists job_roles (
+  id text primary key,
+  category_id text not null references job_categories(id) on delete restrict,
+  name text not null,
+  description text not null default '',
+  aliases jsonb not null default '[]'::jsonb,
+  keywords jsonb not null default '[]'::jsonb,
+  enabled boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists job_roles_category_idx on job_roles(category_id, sort_order);
+
+create table if not exists ats_rule_sets (
+  id text primary key,
+  category_id text not null references job_categories(id) on delete restrict,
+  dimensions jsonb not null default '{}'::jsonb,
+  impact_patterns jsonb not null default '[]'::jsonb,
+  enabled boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists credit_accounts (
+  user_id uuid primary key references users(id) on delete cascade,
+  balance integer not null default 0 check (balance >= 0),
+  lifetime_earned integer not null default 0 check (lifetime_earned >= 0),
+  lifetime_spent integer not null default 0 check (lifetime_spent >= 0),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists credit_transactions (
+  id bigserial primary key,
+  user_id uuid not null references users(id) on delete cascade,
+  amount integer not null,
+  balance_after integer not null check (balance_after >= 0),
+  transaction_type text not null,
+  reason text not null,
+  reference_type text,
+  reference_id text,
+  created_at timestamptz not null default now()
+);
+create index if not exists credit_transactions_user_created_idx on credit_transactions(user_id, created_at desc);
 
 create table if not exists app_events (
   id bigserial primary key,

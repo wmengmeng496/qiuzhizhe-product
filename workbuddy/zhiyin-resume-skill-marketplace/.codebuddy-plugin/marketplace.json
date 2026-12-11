@@ -1,0 +1,22 @@
+{
+  "name": "zhiyin-resume-skills",
+  "description": "职引简历 WorkBuddy 技能市场",
+  "owner": {
+    "name": "职引简历",
+    "email": "support@qiuzhijianli.xyz"
+  },
+  "plugins": [
+    {
+      "name": "zhiyin-resume-optimizer",
+      "description": "基于真实经历和目标岗位 JD 优化中文简历，并连接职引简历账号查询历史和额度",
+      "version": "1.0.1",
+      "source": "./plugins/zhiyin-resume-optimizer",
+      "category": "skill",
+      "author": {
+        "name": "职引简历"
+      },
+      "homepage": "https://www.qiuzhijianli.xyz",
+      "license": "Proprietary"
+    }
+  ]
+}

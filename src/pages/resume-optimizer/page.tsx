@@ -325,7 +325,7 @@ export default function ResumeOptimizerPage() {
   const [previewTab, setPreviewTab] = useState<'optimized' | 'original' | 'diff'>('optimized');
   const [aiConsent, setAiConsent] = useState(false);
   const [resultReviewed, setResultReviewed] = useState(false);
-  const draftReadyRef = useRef(false);
+  const [draftHydratedUserId, setDraftHydratedUserId] = useState('');
 
   useEffect(() => {
     const sync = () => setUser(getStoredUser());
@@ -374,12 +374,12 @@ export default function ResumeOptimizerPage() {
 
   useEffect(() => {
     // Never share a resume draft between accounts. Anonymous drafts are intentionally not persisted.
-    const draftKey = user?.id ? `${RESUME_DRAFT_KEY}:${user.id}` : '';
-    if (!draftKey) { draftReadyRef.current = true; return; }
+    const userId = user?.id || '';
+    const draftKey = userId ? `${RESUME_DRAFT_KEY}:${userId}` : '';
+    if (!draftKey) { setDraftHydratedUserId(''); return; }
     try {
       const raw = localStorage.getItem(draftKey);
       if (!raw) {
-        draftReadyRef.current = true;
         return;
       }
       const draft = JSON.parse(raw) as Partial<ResumeDraft>;
@@ -400,12 +400,12 @@ export default function ResumeOptimizerPage() {
     } catch {
       localStorage.removeItem(draftKey);
     } finally {
-      draftReadyRef.current = true;
+      setDraftHydratedUserId(userId);
     }
   }, [user?.id]);
 
   useEffect(() => {
-    if (!draftReadyRef.current || !user?.id) return;
+    if (!user?.id || draftHydratedUserId !== user.id) return;
     const draft: ResumeDraft = {
       model,
       mode,
@@ -421,7 +421,7 @@ export default function ResumeOptimizerPage() {
       result,
     };
     localStorage.setItem(`${RESUME_DRAFT_KEY}:${user.id}`, JSON.stringify(draft));
-  }, [user?.id, model, mode, keywordMatch, resumeContent, jobRequirements, jobUrl, jobSummary, jobCompany, jobPosition, previewTab, resultContent, result]);
+  }, [user?.id, draftHydratedUserId, model, mode, keywordMatch, resumeContent, jobRequirements, jobUrl, jobSummary, jobCompany, jobPosition, previewTab, resultContent, result]);
 
   const allowedModels = useMemo(
     () => MODEL_OPTIONS.filter((option) => canUseModel(user, option.id)),
@@ -677,8 +677,8 @@ export default function ResumeOptimizerPage() {
           </div>
         </div>
 
-        <div className="grid gap-4 xl:grid-cols-[430px_minmax(0,1fr)]">
-          <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[430px_minmax(0,1fr)]">
+          <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex items-center gap-2 text-sm font-black text-slate-900">
               <FileText className="h-4 w-4" />
               输入
@@ -833,8 +833,8 @@ export default function ResumeOptimizerPage() {
             </button>
           </section>
 
-          <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between gap-3">
+          <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2 text-sm font-black text-slate-900">
                   <Sparkles className="h-4 w-4" />
@@ -842,7 +842,7 @@ export default function ResumeOptimizerPage() {
                 </div>
                 <p className="mt-1 text-xs font-medium text-slate-500">优化结果会直接来自后端模型返回。</p>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={copyOptimized}

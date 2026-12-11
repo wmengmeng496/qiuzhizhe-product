@@ -1,12 +1,15 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { config } from './config.js';
 import { ApiError } from './errors.js';
 import { query, withTransaction } from './db.js';
 import { recordEvent } from './events.js';
 import { verifyCode } from './sms.js';
+import { pool } from './db.js';
+import { buildSessionCookie, createUserSession, parseCookies, resolveUserSession, sessionTokenFromRequest } from './auth-session.js';
+import { hashSecret } from './identity.js';
 
 const emailSchema = z.string().trim().toLowerCase().email();
 const phoneSchema = z.string().trim().regex(/^1[3-9]\d{9}$/, '请输入有效的 11 位手机号');
@@ -33,13 +36,14 @@ const resetPasswordSchema = smsAuthSchema.extend({
 });
 
 
-function publicUser(row) {
+export function publicUser(row) {
   const user = {
-    id: row.id,
+    id: row.user_id || row.id,
     email: row.email?.endsWith('@phone.local') ? '' : row.email,
     phone: row.phone || '',
     displayName: row.display_name,
     plan: row.plan,
+    mustChangePassword: Boolean(row.must_change),
     createdAt: row.created_at,
   };
   Object.defineProperty(user, 'authVersion', { value: row.auth_version || 0, enumerable: false });
@@ -132,14 +136,15 @@ function appBaseUrl(req) {
   return `${req.protocol}://${req.get('host')}`;
 }
 
-function tokenCallbackHtml({ token, user, redirect }) {
-  const payload = JSON.stringify({ token, user, redirect });
-  return `<!doctype html><html><head><meta charset="utf-8"><title>登录成功</title></head><body><script>
-const data = ${payload};
-localStorage.setItem('job_assistant_token', data.token);
-localStorage.setItem('job_assistant_user', JSON.stringify(data.user));
-location.replace(data.redirect || '/');
-</script></body></html>`;
+export function isPasswordChangeAllowedPath(path = '') {
+  return ['/api/me/security', '/api/me/password/change', '/api/me/sessions', '/api/auth/v2/logout']
+    .some((allowed) => String(path).startsWith(allowed));
+}
+
+export function legacyJwtUserIdFromRequest(req) {
+  const header = String(req.headers?.authorization || '');
+  if (!header.startsWith('Bearer ')) return null;
+  try { return verifyToken(header.slice(7)).sub || null; } catch { return null; }
 }
 
 export function signToken(user) {
@@ -160,18 +165,31 @@ function verifyToken(token) {
 
 export async function requireAuth(req, res, next) {
   try {
+    const opaqueToken = sessionTokenFromRequest(req);
+    if (opaqueToken) {
+      const session = await resolveUserSession(pool, opaqueToken);
+      if (session) {
+        req.user = publicUser(session);
+        req.authSessionId = session.id;
+        if (req.user.mustChangePassword && !isPasswordChangeAllowedPath(req.originalUrl)) throw new ApiError(403, '临时密码登录后必须先修改密码');
+        next();
+        return;
+      }
+    }
+
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token) throw new ApiError(401, '请先登录');
-
     const decoded = verifyToken(token);
     try {
       const result = await query(
-        'select id, email, phone, display_name, plan, created_at, auth_version from users where id = $1',
+        "select u.id,u.email,u.phone,u.display_name,u.plan,u.created_at,u.auth_version,p.must_change,p.temporary_expires_at from users u left join password_credentials p on p.user_id=u.id where u.id=$1 and coalesce(u.status,'active')='active'",
         [decoded.sub],
       );
       if (result.rowCount === 0 || Number(decoded.av || 0) !== Number(result.rows[0].auth_version || 0)) throw new ApiError(401, '登录状态已失效');
+      if (result.rows[0].must_change && result.rows[0].temporary_expires_at && new Date(result.rows[0].temporary_expires_at) <= new Date()) throw new ApiError(401, '临时密码已过期，请重新申请');
       req.user = publicUser(result.rows[0]);
+      if (req.user.mustChangePassword && !isPasswordChangeAllowedPath(req.originalUrl)) throw new ApiError(403, '临时密码登录后必须先修改密码');
     } catch (error) {
       if (!isDbUnavailable(error) || process.env.NODE_ENV === 'production') throw error;
       const memoryUser = findMemoryUserById(decoded.sub);
@@ -183,15 +201,6 @@ export async function requireAuth(req, res, next) {
   } catch (error) {
     next(error instanceof ApiError ? error : new ApiError(401, '登录状态已失效'));
   }
-}
-
-export function requireAdmin(req, res, next) {
-  const token = req.headers['x-admin-token'];
-  if (!config.adminToken || token !== config.adminToken) {
-    next(new ApiError(403, '无管理员权限'));
-    return;
-  }
-  next();
 }
 
 export function forgetMemoryUser(userId) {
@@ -319,99 +328,28 @@ export function getWechatConfig(req, res) {
   });
 }
 
-export function startWechatLogin(req, res) {
-  if (!config.wechat.appId || !config.wechat.appSecret) {
-    throw new ApiError(503, '微信扫码登录还没有配置 AppID/AppSecret');
-  }
+const WECHAT_NONCE_COOKIE = 'zhiyin_wechat_nonce';
+function wechatNonceCookie(value) { const secure=process.env.NODE_ENV==='production'?'; Secure':''; return WECHAT_NONCE_COOKIE+'='+encodeURIComponent(value)+'; Path=/; HttpOnly; SameSite=Lax; Max-Age=600'+secure; }
+function clearWechatNonceCookie() { const secure=process.env.NODE_ENV==='production'?'; Secure':''; return WECHAT_NONCE_COOKIE+'=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'+secure; }
 
-  const redirect = safeRedirectPath(req.query.redirect || '/');
-  const state = jwt.sign({ redirect }, config.jwtSecret, { expiresIn: '10m' });
-  const callback = config.wechat.redirectUri || `${appBaseUrl(req)}/api/auth/wechat/callback`;
-  const url = new URL('https://open.weixin.qq.com/connect/qrconnect');
-  url.searchParams.set('appid', config.wechat.appId);
-  url.searchParams.set('redirect_uri', callback);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', 'snsapi_login');
-  url.searchParams.set('state', state);
-  res.redirect(`${url.toString()}#wechat_redirect`);
+export async function startWechatLogin(req, res) {
+  if (!config.wechat.appId || !config.wechat.appSecret) throw new ApiError(503, '微信扫码登录还没有配置 AppID/AppSecret');
+  const redirect=safeRedirectPath(req.query.redirect||'/'); const state=randomBytes(32).toString('base64url'); const browserNonce=randomBytes(32).toString('base64url');
+  await query("insert into external_auth_transactions(provider,state_hash,redirect_path,browser_nonce_hash,expires_at) values('wechat',$1,$2,$3,now()+interval '10 minutes')",[hashSecret(state),redirect,hashSecret(browserNonce)]);
+  const callback=config.wechat.redirectUri||appBaseUrl(req)+'/api/auth/wechat/callback'; const url=new URL('https://open.weixin.qq.com/connect/qrconnect');
+  url.searchParams.set('appid',config.wechat.appId);url.searchParams.set('redirect_uri',callback);url.searchParams.set('response_type','code');url.searchParams.set('scope','snsapi_login');url.searchParams.set('state',state);
+  res.setHeader('Set-Cookie',wechatNonceCookie(browserNonce));res.redirect(url.toString()+'#wechat_redirect');
 }
 
-export async function handleWechatCallback(req, res) {
-  if (!config.wechat.appId || !config.wechat.appSecret) {
-    throw new ApiError(503, '微信扫码登录还没有配置 AppID/AppSecret');
-  }
-
-  const code = String(req.query.code || '');
-  const state = String(req.query.state || '');
-  if (!code || !state) throw new ApiError(400, '微信登录回调参数缺失');
-
-  let redirect = '/';
-  try {
-    redirect = safeRedirectPath(jwt.verify(state, config.jwtSecret).redirect);
-  } catch {
-    throw new ApiError(400, '微信登录状态已过期，请重新扫码');
-  }
-
-  const tokenUrl = new URL('https://api.weixin.qq.com/sns/oauth2/access_token');
-  tokenUrl.searchParams.set('appid', config.wechat.appId);
-  tokenUrl.searchParams.set('secret', config.wechat.appSecret);
-  tokenUrl.searchParams.set('code', code);
-  tokenUrl.searchParams.set('grant_type', 'authorization_code');
-  const tokenResponse = await fetch(tokenUrl);
-  const tokenData = await tokenResponse.json();
-  if (!tokenData.access_token || !tokenData.openid) {
-    throw new ApiError(502, tokenData.errmsg || '微信登录授权失败');
-  }
-
-  const profileUrl = new URL('https://api.weixin.qq.com/sns/userinfo');
-  profileUrl.searchParams.set('access_token', tokenData.access_token);
-  profileUrl.searchParams.set('openid', tokenData.openid);
-  profileUrl.searchParams.set('lang', 'zh_CN');
-  const profileResponse = await fetch(profileUrl);
-  const profile = await profileResponse.json();
-  if (profile.errcode) throw new ApiError(502, profile.errmsg || '微信用户信息获取失败');
-
-  const providerUserId = profile.unionid || tokenData.unionid || tokenData.openid;
-  const nickname = profile.nickname || '微信用户';
-  const avatar = profile.headimgurl || '';
-
-  const existing = await query(
-    `select u.id, u.email, u.phone, u.display_name, u.plan, u.created_at, u.auth_version
-     from user_social_accounts s
-     join users u on u.id = s.user_id
-     where s.provider = 'wechat' and s.provider_user_id = $1`,
-    [providerUserId],
-  );
-
-  let user;
-  if (existing.rowCount > 0) {
-    await query(
-      `update user_social_accounts
-       set nickname = $2, avatar_url = $3, raw_profile = $4, updated_at = now()
-       where provider = 'wechat' and provider_user_id = $1`,
-      [providerUserId, nickname, avatar, JSON.stringify(profile)],
-    );
-    user = publicUser(existing.rows[0]);
-  } else {
-    const email = `wechat_${providerUserId}@wechat.local`;
-    const inserted = await query(
-      `insert into users (email, password_hash, display_name)
-       values ($1, null, $2)
-       returning id, email, phone, display_name, plan, created_at, auth_version`,
-      [email, nickname],
-    );
-    user = publicUser(inserted.rows[0]);
-    await query(
-      `insert into user_social_accounts
-       (user_id, provider, provider_user_id, union_id, nickname, avatar_url, raw_profile)
-       values ($1, 'wechat', $2, $3, $4, $5, $6)`,
-      [user.id, providerUserId, profile.unionid || tokenData.unionid || null, nickname, avatar, JSON.stringify(profile)],
-    );
-    await recordEvent(req, { userId: user.id, eventType: 'auth.wechat.register', entityType: 'user', entityId: user.id });
-  }
-
-  await recordEvent(req, { userId: user.id, eventType: 'auth.wechat.login', entityType: 'user', entityId: user.id });
-  res.type('html').send(tokenCallbackHtml({ token: signToken(user), user, redirect }));
+export async function handleWechatCallback(req,res){
+  if(!config.wechat.appId||!config.wechat.appSecret)throw new ApiError(503,'微信扫码登录还没有配置 AppID/AppSecret');
+  const code=String(req.query.code||'');const state=String(req.query.state||'');const browserNonce=parseCookies(req.headers.cookie||'')[WECHAT_NONCE_COOKIE]||'';if(!code||!state||!browserNonce)throw new ApiError(400,'微信登录回调参数缺失或浏览器会话已失效');
+  const transactionResult=await query("select * from external_auth_transactions where provider='wechat' and state_hash=$1 and browser_nonce_hash=$2 and consumed_at is null and expires_at>now() order by created_at desc limit 1",[hashSecret(state),hashSecret(browserNonce)]);if(!transactionResult.rowCount)throw new ApiError(400,'微信登录状态已过期，请重新扫码');const transaction=transactionResult.rows[0];
+  const tokenUrl=new URL('https://api.weixin.qq.com/sns/oauth2/access_token');tokenUrl.searchParams.set('appid',config.wechat.appId);tokenUrl.searchParams.set('secret',config.wechat.appSecret);tokenUrl.searchParams.set('code',code);tokenUrl.searchParams.set('grant_type','authorization_code');const tokenData=await(await fetch(tokenUrl)).json();if(!tokenData.access_token||!tokenData.openid)throw new ApiError(502,tokenData.errmsg||'微信登录授权失败');
+  const profileUrl=new URL('https://api.weixin.qq.com/sns/userinfo');profileUrl.searchParams.set('access_token',tokenData.access_token);profileUrl.searchParams.set('openid',tokenData.openid);profileUrl.searchParams.set('lang','zh_CN');const profile=await(await fetch(profileUrl)).json();if(profile.errcode)throw new ApiError(502,profile.errmsg||'微信用户信息获取失败');
+  const issuer=config.wechat.appId;const subject=tokenData.openid;const unionId=profile.unionid||tokenData.unionid||null;const existing=await query("select u.*,i.id identity_id from external_identities i join users u on u.id=i.user_id where i.provider='wechat' and (i.issuer=$1 or i.issuer='') and (i.subject=$2 or ($3::text is not null and i.union_id=$3)) limit 1",[issuer,subject,unionId]);
+  if(existing.rowCount){const user=existing.rows[0];const verifiedPhone=await query("select 1 from user_contacts where user_id=$1 and contact_type='phone' and verified_at is not null limit 1",[user.id]);if(verifiedPhone.rowCount&&user.status==='active'){const session=await withTransaction(async(client)=>{await client.query('update external_auth_transactions set consumed_at=now() where id=$1',[transaction.id]);await client.query("update external_identities set display_name=$2,avatar_url=$3,updated_at=now() where id=$1",[user.identity_id,String(profile.nickname||'微信用户').slice(0,80),String(profile.headimgurl||'').slice(0,1000)]);return createUserSession(client,{userId:user.id,req});});res.setHeader('Set-Cookie',[buildSessionCookie(session.token),clearWechatNonceCookie()]);await recordEvent(req,{userId:user.id,eventType:'auth.wechat.login',entityType:'user',entityId:user.id});res.redirect(transaction.redirect_path||'/');return;}}
+  const sanitized={issuer,subject,unionId,sourceUserId:existing.rows[0]?.id||null,displayName:String(profile.nickname||'微信用户').slice(0,80),avatarUrl:String(profile.headimgurl||'').slice(0,1000)};await query('update external_auth_transactions set provider_subject=$2,provider_payload=$3 where id=$1',[transaction.id,subject,JSON.stringify(sanitized)]);const next=new URL('/auth',appBaseUrl(req));next.searchParams.set('wechatLink',transaction.id);next.searchParams.set('redirect',transaction.redirect_path||'/');res.redirect(next.pathname+next.search);
 }
 
 export async function verifyMemoryUserPassword(id, password) {

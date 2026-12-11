@@ -4,6 +4,7 @@ import { ApiError } from './errors.js';
 
 const usageByUser = new Map();
 const optimizationsByUser = new Map();
+const atsAssessmentsByUser = new Map();
 
 function currentPeriod() {
   return new Date().toISOString().slice(0, 7);
@@ -88,7 +89,23 @@ export function listDevResumeOptimizations(userId) {
   return optimizationsByUser.get(userId) || [];
 }
 
+export function saveDevAtsAssessment(userId, record) {
+  const saved = {
+    id: `local-${randomUUID()}`,
+    created_at: new Date().toISOString(),
+    ...record,
+  };
+  const records = atsAssessmentsByUser.get(userId) || [];
+  atsAssessmentsByUser.set(userId, [saved, ...records].slice(0, 100));
+  return saved;
+}
+
+export function listDevAtsAssessments(userId) {
+  return atsAssessmentsByUser.get(userId) || [];
+}
+
 export function deleteDevUserData(userId, { preserveUsage = false } = {}) {
   if (!preserveUsage) usageByUser.delete(userId);
   optimizationsByUser.delete(userId);
+  atsAssessmentsByUser.delete(userId);
 }

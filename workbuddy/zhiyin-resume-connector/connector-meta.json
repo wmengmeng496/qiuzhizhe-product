@@ -1,0 +1,32 @@
+{
+  "name": "职引简历",
+  "name_zh": "职引简历",
+  "name_en": "Zhiyin Resume",
+  "description": "连接职引简历账号，根据真实经历和目标岗位优化中文简历，并查询历史记录、套餐及剩余额度。",
+  "description_zh": "连接职引简历账号，根据真实经历和目标岗位优化中文简历，并查询历史记录、套餐及剩余额度。",
+  "description_en": "Connect your Zhiyin Resume account to optimize Chinese resumes against target roles and review history, plan, and quota.",
+  "source": "zhiyin-resume",
+  "type": "mcp",
+  "auth_mode": "server-side",
+  "version": "1.0.0",
+  "examples_zh": [
+    "根据这份产品经理 JD 优化我的工作经历",
+    "查看我最近 5 次简历优化记录",
+    "查看我的职引简历套餐和剩余额度"
+  ],
+  "examples_en": [
+    "Optimize my work experience for this product manager job description",
+    "Show my five most recent resume optimizations",
+    "Show my Zhiyin Resume plan and remaining quota"
+  ],
+  "minWorkbuddyVersion": "4.24.0",
+  "server_auth": {
+    "auth_type": "mcp_oauth",
+    "data": {
+      "mcp_oauth": {
+        "server_url": "https://www.qiuzhijianli.xyz/api/mcp",
+        "scopes": "openid profile resume.read resume.write"
+      }
+    }
+  }
+}

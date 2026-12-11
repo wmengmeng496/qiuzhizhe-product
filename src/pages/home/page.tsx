@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { createResumeOptimization } from '@/lib/backend-service';
-import { fetchJobDescription, getStoredUser } from '@/lib/api';
+import { createAtsAssessment, createResumeOptimization, type AtsAssessmentResult } from '@/lib/backend-service';
+import AtsAssessmentPanel from '@/components/ats/AtsAssessmentPanel';
+import { fetchJobDescription, getMe, getStoredUser } from '@/lib/api';
 import { hasReadableResumeText, readResumeFile } from '@/lib/resume-file-reader';
 import type { OptimizeMode } from '../resume-optimizer/page';
 
@@ -73,6 +74,7 @@ interface ChatSession {
   command: string;
   activeMode: OptimizeMode;
   uploadedFile: UploadedResumeFile | null;
+  atsAssessment?: AtsAssessmentResult | null;
   jobRequirements: string;
   model?: WorkspaceModel;
 }
@@ -576,6 +578,7 @@ function createDefaultSession(messages: ChatMessage[] = []): ChatSession {
     command: '',
     activeMode: 'full',
     uploadedFile: null,
+    atsAssessment: null,
     jobRequirements: '',
     model: DEFAULT_WORKSPACE_MODEL,
   };
@@ -594,6 +597,7 @@ function createBlankSession(): ChatSession {
     command: '',
     activeMode: 'full',
     uploadedFile: null,
+    atsAssessment: null,
     jobRequirements: '',
     model: DEFAULT_WORKSPACE_MODEL,
   };
@@ -656,6 +660,7 @@ function readChatWorkspace(): ChatWorkspace {
               command: '',
               activeMode: 'full' as const,
               uploadedFile: null,
+              atsAssessment: null,
               jobRequirements: session.jobRequirements?.trim() === LEGACY_SEEDED_JD.trim() ? '' : session.jobRequirements ?? '',
               model: session.model ?? DEFAULT_WORKSPACE_MODEL,
             };
@@ -668,6 +673,7 @@ function readChatWorkspace(): ChatWorkspace {
             ...session,
             resumeContent: content,
             result: shouldCleanResult ? buildUploadedResumeResult(content) : { ...session.result, matchScore: session.result.matchScore ?? Number.NaN },
+            atsAssessment: session.atsAssessment ?? null,
             jobRequirements: session.jobRequirements?.trim() === LEGACY_SEEDED_JD.trim() ? '' : session.jobRequirements ?? '',
             model: session.model ?? DEFAULT_WORKSPACE_MODEL,
           };
@@ -1799,14 +1805,18 @@ export default function HomePage() {
   const [optimizationFlow, setOptimizationFlow] = useState<OptimizationFlow>('resume');
   const [optimizationStageIndex, setOptimizationStageIndex] = useState(0);
   const [uploadingResume, setUploadingResume] = useState(false);
+  const [assessingResume, setAssessingResume] = useState(false);
+  const [atsAssessment, setAtsAssessment] = useState<AtsAssessmentResult | null>(initialSession.atsAssessment ?? null);
   const [resumePageImages, setResumePageImages] = useState<string[]>([]);
   const [toast, setToast] = useState('');
   const [aiConsent, setAiConsent] = useState(false);
+  const [creditBalance, setCreditBalance] = useState(0);
   const operationPendingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const user = getStoredUser();
   const isDesktop = useIsDesktop();
   const isPreviewDocked = useIsPreviewDocked();
+  useEffect(() => { getMe().then((data) => setCreditBalance(data.credits?.balance || 0)).catch(() => {}); }, []);
   const currentResume = useMemo(() => parseResume(result.optimizedContent), [result.optimizedContent]);
   const resumeModules = useMemo(() => detectResumeModules(result.optimizedContent || resumeContent), [result.optimizedContent, resumeContent]);
   const jobTarget = useMemo(() => parseJobTarget(jobRequirements, 'paste'), [jobRequirements]);
@@ -1873,11 +1883,12 @@ export default function HomePage() {
         command,
         activeMode,
         uploadedFile,
+        atsAssessment,
         jobRequirements,
         model: selectedModel,
       };
     }));
-  }, [activeMode, activeSessionId, command, jobRequirements, messages, result, resumeContent, selectedModel, uploadedFile]);
+  }, [activeMode, activeSessionId, atsAssessment, command, jobRequirements, messages, result, resumeContent, selectedModel, uploadedFile]);
 
   useEffect(() => {
     window.localStorage.setItem(scopedLocalKey(CHAT_SESSIONS_KEY), JSON.stringify(sessions));
@@ -1934,6 +1945,7 @@ export default function HomePage() {
     setActiveModuleKey(session.activeMode);
     setSelectedModel(session.model ?? DEFAULT_WORKSPACE_MODEL);
     setUploadedFile(session.uploadedFile);
+    setAtsAssessment(session.atsAssessment ?? null);
     setJobRequirements(session.jobRequirements ?? '');
     setDraftJobRequirements(session.jobRequirements ?? '');
     setDrawerOpen(false);
@@ -1949,6 +1961,7 @@ export default function HomePage() {
     setResumePageImages([]);
     setResumeContent(content);
     setUploadedFile(null);
+    setAtsAssessment(null);
     setResult({
       optimizedContent: content,
       keywords: record.keywords,
@@ -1984,6 +1997,7 @@ export default function HomePage() {
     setActiveModuleKey(session.activeMode);
     setSelectedModel(session.model ?? DEFAULT_WORKSPACE_MODEL);
     setUploadedFile(null);
+    setAtsAssessment(null);
     setJobRequirements(session.jobRequirements);
     setDraftJobRequirements(session.jobRequirements);
     setDrawerOpen(false);
@@ -2008,6 +2022,7 @@ export default function HomePage() {
       setResumePageImages(parsed.pageImages);
       const fileMeta = { name: file.name, size: file.size, type: file.type || getFileExtension(file.name) };
       setUploadedFile(fileMeta);
+      setAtsAssessment(null);
       setResumeContent(parsed.content);
       setResult(buildUploadedResumeResult(parsed.content));
       setActiveResumeVersion(0);
@@ -2025,12 +2040,61 @@ export default function HomePage() {
     } catch (error) {
       setResumePageImages([]);
       setUploadedFile(null);
+      setAtsAssessment(null);
       setResumeContent('');
       setResult(EMPTY_RESULT);
       showToast(error instanceof Error ? error.message : '文件读取失败，请重试');
     } finally {
       operationPendingRef.current = false;
       setUploadingResume(false);
+      setStatusText('');
+    }
+  };
+
+  const assessUploadedResume = async () => {
+    if (operationPendingRef.current) { showToast('请等待当前操作完成'); return; }
+    if (!uploadedFile) { showToast('请先上传简历'); return; }
+    if (!user) { showToast('请先登录后再进行 ATS 评分'); return; }
+    if (jobRequirements.trim().length < 20 || jobRequirements.trim() === LEGACY_SEEDED_JD.trim()) {
+      setShowJobPanel(true);
+      showToast('请先填写完整的目标岗位 JD，再进行 ATS 评分');
+      return;
+    }
+    if (!aiConsent) { showToast('请先勾选“同意发送给 AI”'); return; }
+    if ((!hasEnoughReadableResumeText(resumeContent) || resumeContent.trim() === LEGACY_SEEDED_RESUME.trim()) && resumePageImages.length === 0) {
+      showToast('简历内容无法识别，请重新上传');
+      return;
+    }
+
+    operationPendingRef.current = true;
+    setAssessingResume(true);
+    setStatusText(resumePageImages.length > 0 ? '正在识别简历并进行 ATS 评分' : '正在对照 JD 进行 ATS 评分');
+    try {
+      const assessment = await createAtsAssessment({
+        resumeContent: resumeContent.trim(),
+        jobRequirements: jobRequirements.trim(),
+        model: selectedModel,
+        jobTitle: jobTarget.role,
+        company: jobTarget.company,
+        resumePageImages: resumePageImages.length > 0 ? resumePageImages : undefined,
+        aiConsent: true,
+      });
+      setAtsAssessment(assessment);
+      if (assessment.originalContent?.trim()) {
+        setResumeContent(assessment.originalContent);
+        setResumePageImages([]);
+      }
+      addMessage({
+        role: 'assistant',
+        content: `ATS 评分已完成：${assessment.overallScore} 分。报告已显示在上传简历下方，可按缺失关键词和优先建议继续优化。`,
+      });
+      showToast('ATS 评分已完成');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'ATS 评分失败，请稍后再试';
+      showToast(message);
+    } finally {
+      operationPendingRef.current = false;
+      setAssessingResume(false);
       setStatusText('');
     }
   };
@@ -2156,6 +2220,7 @@ ${trimmedInstruction}`,
       return;
     }
     setJobRequirements(next);
+    setAtsAssessment(null);
     setDraftJobRequirements(next);
     setJobError('');
     setCommand('基于当前 JD 优化项目经验，突出职责、动作、技术难点和结果');
@@ -2180,6 +2245,7 @@ ${trimmedInstruction}`,
     try {
       const job = await fetchJobDescription(trimmedUrl);
       setJobRequirements(job.content);
+      setAtsAssessment(null);
       setDraftJobRequirements(job.content);
       setCommand('基于当前 JD 优化项目经验，突出职责、动作、技术难点和结果');
       setActiveMode('project');
@@ -2228,7 +2294,7 @@ ${trimmedInstruction}`,
               </button>
               <Link to="/credits" className="hidden h-9 items-center gap-2 rounded-lg border border-violet-200 bg-violet-50 px-3 text-sm font-black text-violet-700 md:flex">
                 <i className="ri-copper-coin-line" />
-                3,280
+                {creditBalance.toLocaleString()}
                 <span className="text-violet-500">明细</span>
               </Link>
               {user ? (
@@ -2289,28 +2355,47 @@ ${trimmedInstruction}`,
                       </div>
                     )}
                     {uploadedFile && (
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-100 bg-emerald-50/80 p-3 text-sm">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-emerald-600 shadow-sm">
-                            <i className={getUploadIcon(uploadedFile.type || uploadedFile.name)} />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate font-black text-slate-800">{uploadedFile.name}</div>
-                            <div className="text-xs font-bold text-emerald-600">{formatFileSize(uploadedFile.size)} · 原始简历已存档</div>
+                      <div className="space-y-4 rounded-2xl border border-emerald-100 bg-emerald-50/80 p-4 text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-emerald-600 shadow-sm">
+                              <i className={getUploadIcon(uploadedFile.type || uploadedFile.name)} />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="truncate font-black text-slate-800">{uploadedFile.name}</div>
+                              <div className="text-xs font-bold text-emerald-600">{formatFileSize(uploadedFile.size)} · 上传成功</div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResumePreviewMode('original');
+                                setDrawerOpen(true);
+                                showToast('已查看原始简历内容');
+                              }}
+                              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-black text-emerald-700 shadow-sm transition hover:bg-emerald-50"
+                            >
+                              <i className="ri-file-text-line" />
+                              查看原文
+                            </button>
+                            <button
+                              type="button"
+                              onClick={assessUploadedResume}
+                              disabled={assessingResume || loading || uploadingResume}
+                              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-950 px-3 text-xs font-black text-white shadow-sm transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <i className={assessingResume ? 'ri-loader-4-line animate-spin' : 'ri-file-search-line'} />
+                              {atsAssessment ? '重新评分' : 'ATS 评分'}
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setResumePreviewMode('original');
-                            setDrawerOpen(true);
-                            showToast('已查看原始简历内容');
-                          }}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-black text-emerald-700 shadow-sm transition hover:bg-emerald-50"
-                        >
-                          <i className="ri-file-text-line" />
-                          查看原始简历
-                        </button>
+                        {!atsAssessment && (
+                          <p className="border-t border-emerald-100 pt-3 text-xs leading-5 text-slate-500">
+                            上传完成后可根据当前目标 JD 检查关键词、硬性条件、经历相关性和 ATS 可读性。
+                          </p>
+                        )}
+                        {atsAssessment && <AtsAssessmentPanel assessment={atsAssessment} compact />}
                       </div>
                     )}
                     {jobRequirements.trim() && !showJobPanel && (
