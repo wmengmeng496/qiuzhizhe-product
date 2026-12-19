@@ -77,14 +77,21 @@ export async function readResumeFile(
       throw new Error(`PDF 不能超过 ${MAX_TEXT_PDF_PAGES} 页，请上传精简版简历`);
     }
     const content = cleanExtractedResumeText(analysis.text);
-    const requiresOcr = analysis.requiresOcr || !hasReadableResumeText(content);
-    if (!requiresOcr) return { content, pageImages: [], requiresOcr: false, pageCount: analysis.pageCount };
+    const hasText = hasReadableResumeText(content);
+
+    // If PDF text is readable and substantial, prioritize using the extracted text directly
+    // This avoids OCR failures and prevents discarding the user's real resume content
+    if (hasText) {
+      return { content, pageImages: [], requiresOcr: false, pageCount: analysis.pageCount };
+    }
+
+    // Only fallback to image OCR when text cannot be extracted (e.g. pure scanned image PDF)
     if (analysis.pageCount > MAX_OCR_PDF_PAGES) {
-      throw new Error(`复杂版式或扫描版 PDF 最多支持 ${MAX_OCR_PDF_PAGES} 页，请上传精简版或可复制文本的 DOCX / TXT`);
+      throw new Error(`纯图片扫描版 PDF 最多支持 ${MAX_OCR_PDF_PAGES} 页，请上传精简版或可复制文本的 DOCX / TXT`);
     }
     options.onStatus?.('正在解析 PDF 页面图像...');
     const pageImages = await extractPdfPageImages(file, MAX_OCR_PDF_PAGES);
-    if (!pageImages.length) throw new Error('PDF 未生成可识别页面，请上传 DOCX / TXT 简历');
+    if (!pageImages.length) throw new Error('PDF 未提取到有效文字且无法生成识别页面，请上传 DOCX / TXT 简历');
     return { content: '', pageImages, requiresOcr: true, pageCount: analysis.pageCount };
   }
 

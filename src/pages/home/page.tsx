@@ -888,8 +888,9 @@ function ResumePreview({
           ))}
         </div>
       </div>
-      <div className={`mb-7 text-sm font-bold ${mutedClass}`}>
-        {Number.isFinite(result.matchScore) ? `JD 匹配分 ${result.matchScore} | ` : ''}模板：ATS 友好版
+      <div className={`mb-5 flex items-center justify-between text-xs font-bold ${mutedClass}`}>
+        <span>{Number.isFinite(result.matchScore) ? `JD 匹配度 ${result.matchScore} 分` : '已按 JD 定向优化'}</span>
+        <span className="rounded bg-indigo-50/80 px-2 py-0.5 text-indigo-700">精简排版</span>
       </div>
       <div className="space-y-6">
         {result.optimizedContent
